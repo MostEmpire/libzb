@@ -44,8 +44,9 @@
 #define NWK_TXDATA_PEND_TAB_SIZE    16
 
 /*
- * The lifetime a new entry starts with, in nwkDataPendPeriodic ticks. Six
- * bits hold it, so sixty is close to the top of the range.
+ * The lifetime a new entry starts with, in nwkDataPendPeriodic ticks of one
+ * second: sixty seconds. Six bits hold it, so sixty is close to the top of
+ * the range.
  */
 #define NWK_TXDATA_PEND_EXPIRATION      60
 
@@ -389,13 +390,14 @@ nwk_txDataPendEntry_t *nwkTxDataPendTabEntryAdd(void *pCache,
 
 
 /*
- * Age the pending-transmission table: a used entry counts its expiration
- * time down and is dropped, buffer and all, once it reaches zero. Returns at
- * once when the table is empty.
- *
- * Nothing in this firmware calls it -- it is not on second_clock.c's
- * per-second list -- so parked frames leave the table only through
- * nwkDiscDataPendSend and nwkDiscDataPendClear when their discovery ends.
+ * Age the pending-transmission table, once a second (second_clock.c's
+ * list): a used entry counts its expiration time down and is dropped, buffer
+ * and all, once it reaches zero, so a frame is held at most sixty seconds.
+ * That is a backstop well beyond everything that normally releases an entry
+ * -- the MAC data confirm, the end of a route discovery
+ * (nwkDiscDataPendSend, nwkDiscDataPendClear) and the end of a broadcast --
+ * for a frame none of them ever comes for. Returns at once when the table is
+ * empty.
  */
 void nwkDataPendPeriodic(void)
 {

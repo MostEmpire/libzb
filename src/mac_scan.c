@@ -1,17 +1,17 @@
 /*
  * mac_scan.c -- the MLME-SCAN service.
  *
- * Energy-detect, active and orphan scans (IEEE 802.15.4-2006, 7.5.2.1). A
- * scan borrows the radio: tl_zbMacScanRequestHandler saves the channel and
- * transceiver state and starts a timer, and tl_zbMacScanRunning, called
- * from the timer, does one channel's work per call -- start an energy
- * detect, send a beacon request, or send an orphan notification -- until
- * the channel mask is used up or an orphan scan has been answered. It then
- * writes the MLME-SCAN.confirm over the request, restores the radio and
- * stops the timer. Beacons heard during an active scan are counted by
- * tl_zbMacActiveScanListAdd (NWK records the candidates in its neighbour
- * table); a coordinator realignment answering an orphan scan is noted by
- * tl_zbMacOrphanScanStatusUpdate. Passive scans are not supported.
+ * Energy-detect, active, passive and orphan scans (IEEE 802.15.4-2006,
+ * 7.5.2.1). A scan borrows the radio: tl_zbMacScanRequestHandler saves the
+ * channel and transceiver state and starts a timer, and tl_zbMacScanRunning,
+ * called from the timer, does one channel's work per call -- start an energy
+ * detect, send a beacon request, just listen, or send an orphan
+ * notification -- until the channel mask is used up or an orphan scan has
+ * been answered. It then writes the MLME-SCAN.confirm over the request,
+ * restores the radio and stops the timer. Beacons heard during an active or
+ * passive scan are counted by tl_zbMacActiveScanListAdd (NWK records the
+ * candidates in its neighbour table); a coordinator realignment answering an
+ * orphan scan is noted by tl_zbMacOrphanScanStatusUpdate.
  *
  * Interface: mac_scan.h; the scan state is declared in mac_state_data.h.
  */
@@ -76,11 +76,8 @@
 #define MAC_TX_OPTION_NONE          0
 #define MAC_TX_NO_DELAY             0
 
-/*
- * The largest scan duration accepted. The standard allows 0..14; this stack
- * refuses anything above 7.
- */
-#define MAC_SCAN_DURATION_MAX       7
+/* The largest scan duration the standard allows (7.1.11.1.1). */
+#define MAC_SCAN_DURATION_MAX       14
 
 /*
  * The scan state, zero at boot, and the two channel words: the scan cursor,
@@ -102,9 +99,9 @@ void tl_zbMacOrphanScanStatusUpdate(void)
 }
 
 /*
- * Count one more beacon heard during an active scan (or, for an energy scan,
- * one more reading). The argument is not read; the receive path passes
- * zero. There is no bound check here.
+ * Count one more beacon heard during an active or passive scan (or, for an
+ * energy scan, one more reading). The argument is not read; the receive path
+ * passes zero. There is no bound check here.
  */
 void tl_zbMacActiveScanListAdd(void *arg)
 {
@@ -331,6 +328,8 @@ s32 tl_zbMacScanRunning(void *arg)
 		tl_zbMacMlmeOrphanNotificationCmdSend();
 	} else if (scanType == ACTIVE_SCAN) {
 		tl_zbMacMlmeBeaconRequestCmdSend();
+	} else if (scanType == PASSIVE_SCAN) {
+		rf_setTrxState(RF_STATE_RX);
 	}
 
 	g_macScanParam.scanChannels &= ~(1u << g_macScanChannel);
@@ -342,10 +341,11 @@ s32 tl_zbMacScanRunning(void *arg)
  * MLME-SCAN.request from NWK: start a scan.
  *
  * Two refusals, checked in this order: a scan already running cannot be
- * joined (IN_SCAN_DOING), and a duration above 7 is INVALID_PARAMETER --
- * which wins when both apply. A scan type other than energy detect, active
- * or orphan is refused with INVALID_PARAMETER too, after the scan state has
- * been set up. A refusal is confirmed at once, in the request buffer.
+ * joined (IN_SCAN_DOING), and a duration above 14 is INVALID_PARAMETER --
+ * which wins when both apply. A scan type other than energy detect, active,
+ * passive or orphan is refused with INVALID_PARAMETER too, after the scan
+ * state has been set up. A refusal is confirmed at once, in the request
+ * buffer.
  *
  * The channel and transceiver state are saved before anything is retuned:
  * the scan borrows the radio, and its end gives it back as it was. The
@@ -353,10 +353,12 @@ s32 tl_zbMacScanRunning(void *arg)
  * interrupted scan left behind is discarded.
  *
  * The first channel's work is done at once; the timer then runs every
- * aBaseSuperframeDuration times a count of unit periods. For an energy or
- * active scan the count is 2^duration + 1, the standard's formula; for an
- * orphan scan it is macResponseWaitTime, the time a coordinator has to
- * answer with a realignment.
+ * aBaseSuperframeDuration times a count of unit periods. For an energy,
+ * active or passive scan the count is 2^duration + 1, the standard's
+ * formula; for an orphan scan it is macResponseWaitTime, the time a
+ * coordinator has to answer with a realignment. A passive scan sends
+ * nothing: it listens on each channel for that long and takes the beacons
+ * other devices' requests draw.
  */
 void tl_zbMacScanRequestHandler(void *arg)
 {
@@ -364,11 +366,11 @@ void tl_zbMacScanRequestHandler(void *arg)
 	zb_mac_mlme_scan_conf_t *pCnf = arg;
 	u8 scanType = pReq->scanType;
 	u8 status = MAC_SUCCESS;
-	u8 units;
+	u32 units;
 
-	/* The three scanning states are consecutive: one range test covers them. */
+	/* The four scanning states are consecutive: one range test covers them. */
 	if ((u8)(g_zbMacCtx.status - ZB_MAC_STATE_ED_SCAN)
-	   <= ZB_MAC_STATE_ORPHAN_SCAN - ZB_MAC_STATE_ED_SCAN) {
+	   <= ZB_MAC_STATE_PASSIVE_SCAN - ZB_MAC_STATE_ED_SCAN) {
 		status = MAC_STA_IN_SCAN_DOING;
 	}
 
@@ -379,7 +381,7 @@ void tl_zbMacScanRequestHandler(void *arg)
 	if (status == MAC_SUCCESS) {
 		g_macScanParam.scanType     = scanType;
 		g_macScanParam.scanChannels = pReq->scanChannels;
-		g_macScanParam.durationUnits = (1 << pReq->scanDuration) + 1;
+		g_macScanParam.scanDuration = pReq->scanDuration;
 		g_macScanParam.pReq         = pReq;
 
 		g_macScanParam.activeScanListCnt = 0;
@@ -394,6 +396,8 @@ void tl_zbMacScanRequestHandler(void *arg)
 			g_zbMacCtx.status = ZB_MAC_STATE_ACTIVE_SCAN;
 		} else if (pReq->scanType == ORPHAN_SCAN) {
 			g_zbMacCtx.status = ZB_MAC_STATE_ORPHAN_SCAN;
+		} else if (pReq->scanType == PASSIVE_SCAN) {
+			g_zbMacCtx.status = ZB_MAC_STATE_PASSIVE_SCAN;
 		} else {
 			status = MAC_STA_INVALID_PARAMETER;
 
@@ -409,7 +413,7 @@ void tl_zbMacScanRequestHandler(void *arg)
 		if (pReq->scanType == ORPHAN_SCAN) {
 			units = g_zbInfo.macPib.respWaitTime;
 		} else {
-			units = g_macScanParam.durationUnits;
+			units = (1u << g_macScanParam.scanDuration) + 1;
 		}
 
 		g_macScanParam.timer =

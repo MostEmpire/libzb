@@ -119,6 +119,13 @@ extern tl_zb_mac_ctx_t g_zbMacCtx __attribute__((aligned(4)));	/* this unit sees
 #define NWK_UPDATE_INFO_CNT             1
 
 /*
+ * The largest PAN id a network may move to: Zigbee PAN ids are 0x0000 to
+ * 0x3fff (Zigbee specification 3.2.2.3.3), so 0xffff and the rest of the top
+ * range are never chosen.
+ */
+#define NWK_PANID_MAX                   0x3fff
+
+/*
  * The application registers a block of callbacks (zdo_appIndCb_t,
  * zdo_callbacks.h); its network update indication hook allows a PAN id change
  * by answering exactly one.
@@ -195,16 +202,16 @@ void tl_zbNwkNetworkUpdateCmdHandler(void *arg, nwk_hdr_t *pNwkHdr, void *pCmd)
  * address in the NIB against this device's own is the whole of that test, and
  * it is the first thing here because the two paths share nothing else.
  *
- * The manager picks a new PAN id at random and rejects every id it already
- * knows about. The known list is what the beacons heard on this channel
- * filled in, so choosing one of those would move the network straight into a
- * second conflict. Zero is rejected too, and because the draw is a retry
- * loop rather than a search, an unlucky pick simply costs another go round.
- * The draw is the full 16 bits: nothing limits it to the specification's PAN
- * id range (0x0000-0x3fff) or excludes the broadcast PAN id 0xffff.
+ * The manager picks a new PAN id at random from the specification's range,
+ * 0x0000-0x3fff, and rejects every id it already knows about. The known list
+ * is what the beacons heard on this channel filled in, so choosing one of
+ * those would move the network straight into a second conflict. The current
+ * PAN id (the one in conflict) and zero are rejected too, and because the
+ * draw is a retry loop rather than a search, an unlucky pick simply costs
+ * another go round.
  *
- * The loop has no bound: the known list holds at most sixteen entries out of
- * sixty-five thousand, so the draw all but always succeeds first time. A
+ * The loop has no bound: the known list holds at most eight entries out of
+ * sixteen thousand, so the draw all but always succeeds first time. A
  * known id jumps straight back to the draw.
  *
  * The NIB's update id (nwkUpdateId) is incremented before the update goes
@@ -224,7 +231,7 @@ void tl_zbNwkPanidConflictProcess(void *pBuf)
 	}
 
 DRAW:
-	newPanId = (u16)drv_u32Rand();
+	newPanId = (u16)drv_u32Rand() & NWK_PANID_MAX;
 
 	for (i = 0; i < g_zbNwkCtx.known_panids_cnt; i++) {
 		if (g_zbNwkCtx.known_panids[i] == newPanId) {
@@ -232,7 +239,7 @@ DRAW:
 		}
 	}
 
-	if (!newPanId) {
+	if (!newPanId || newPanId == g_zbInfo.nwkNib.panId) {
 		goto DRAW;
 	}
 
@@ -498,8 +505,8 @@ void nwkUpdateCmdHandler(void *arg, nwk_hdr_t *pNwkHdr, void *cmd)
  * tl_zbNwkReportForPanidConflict sends, and it does the same draw
  * tl_zbNwkPanidConflictProcess does -- with one more list to avoid.
  *
- * The reporter sends the ids it can see, and those are rejected as well as
- * the ones this device knows about. That is the reason a report carries a list
+ * The draw is from 0x0000-0x3fff. The reporter sends the ids it can see, and
+ * those are rejected as well as the ones this device knows about. That is the reason a report carries a list
  * at all: the manager cannot hear what the reporter hears, so without the list
  * it could pick an id that is free here and already taken over there, and the
  * conflict would simply move.
@@ -532,7 +539,7 @@ void nwkReportCmdHandler(void *pBuf, void *cmd)
 	g_zbNwkCtx.panIdConflict = 1;
 
 DRAW:
-	newPanId = (u16)drv_u32Rand();
+	newPanId = (u16)drv_u32Rand() & NWK_PANID_MAX;
 
 	for (i = 0; i < g_zbNwkCtx.known_panids_cnt; i++) {
 		if (g_zbNwkCtx.known_panids[i] == newPanId) {
@@ -547,7 +554,7 @@ DRAW:
 		}
 	}
 
-	if (!newPanId) {
+	if (!newPanId || newPanId == g_zbInfo.nwkNib.panId) {
 		goto DRAW;
 	}
 

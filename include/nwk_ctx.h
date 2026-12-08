@@ -111,7 +111,13 @@ typedef struct {
 	u32 scanChannels;                                 /* +44 */
 	u8  scanDuration;                                 /* +48 */
 
-	/* The node's status bits, with the SDK's names. */
+	/*
+	 * The node's status bits, with the SDK's names. joined_pro means
+	 * "joined across stack profiles": the parent chosen is on a network
+	 * whose stack profile differs from this PRO device's (for instance
+	 * plain Zigbee, profile 1), so the device is an end device there and
+	 * its MAC does not act as a router (tl_zbNwkParentChoose, nwk_join.c).
+	 */
 	u8 is_factory_new    : 1;                         /* +49 bit 0 */
 	u8 permit_join       : 1;
 	u8 joined            : 1;

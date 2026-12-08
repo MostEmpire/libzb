@@ -144,11 +144,13 @@ void tl_zbNwkNlmePermitJoiningRequestHandler(void *arg)
 }
 
 /*
- * Is joining currently permitted? This answers from the permit-join timer
- * alone: true while a timed window is open, false for a window opened
- * indefinitely (255), which arms no timer.
+ * Is joining currently permitted? This answers from the MAC's
+ * associationPermit, which is what admits or refuses an association
+ * request: true while a window is open, timed or indefinite (255, which arms
+ * no timer), and false once it has been closed, has timed out, or the MAC
+ * has been reset.
  */
 bool nwkPermitJoinEn(void)
 {
-	return (permitJoinTimerEvt != 0);
+	return g_zbInfo.macPib.associationPermit != 0;
 }

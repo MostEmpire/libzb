@@ -60,9 +60,31 @@ extern tl_zb_mac_ctx_t g_zbMacCtx __attribute__((aligned(4)));	/* this unit's wo
 #include "sdk_zb_mac.h"
 
 /*
- * The frame-wait multiplier, in symbols per backoff slot; see mac_pibNvInit.
+ * IEEE 802.15.4-2006 constants of the 2.4 GHz O-QPSK PHY, in symbols:
+ * aUnitBackoffPeriod (7.4.1), aTurnaroundTime (6.4.1), phySHRDuration (four
+ * preamble octets and the SFD, 6.4.2), phySymbolsPerOctet and
+ * aMaxPHYPacketSize.
  */
-#define MAC_FRAME_WAIT_SYMBOLS_PER_SLOT 296
+#define MAC_UNIT_BACKOFF_PERIOD_SYMBOLS 20
+#define MAC_PHY_TURNAROUND_SYMBOLS      12
+#define MAC_PHY_SHR_DURATION_SYMBOLS    10
+#define MAC_PHY_SYMBOLS_PER_OCTET       2
+#define MAC_PHY_MAX_PACKET_SIZE         127
+
+/*
+ * macAckWaitDuration (7.4.2): aUnitBackoffPeriod + aTurnaroundTime +
+ * phySHRDuration + 6 * phySymbolsPerOctet, 54 symbols (864 us).
+ */
+#define MAC_ACK_WAIT_DURATION_SYMBOLS (MAC_UNIT_BACKOFF_PERIOD_SYMBOLS \
+	+ MAC_PHY_TURNAROUND_SYMBOLS + MAC_PHY_SHR_DURATION_SYMBOLS \
+	+ 6 * MAC_PHY_SYMBOLS_PER_OCTET)
+
+/*
+ * phyMaxFrameDuration (6.4.2): phySHRDuration + (aMaxPHYPacketSize + 1) *
+ * phySymbolsPerOctet, 266 symbols.
+ */
+#define MAC_PHY_MAX_FRAME_DURATION_SYMBOLS (MAC_PHY_SHR_DURATION_SYMBOLS \
+	+ (MAC_PHY_MAX_PACKET_SIZE + 1) * MAC_PHY_SYMBOLS_PER_OCTET)
 
 /*
  * The MAC context and the application's MAC event hooks, zero-filled at
@@ -99,6 +121,49 @@ __attribute__((aligned(4))) = {
 	{MAC_MLME_START_REQ, tl_zbMacStartRequestHandler},
 	{MAC_MLME_DISASSOCIATE_REQ, tl_zbMacDisassociateRequestHandler},
 };
+
+/*
+ * macMaxFrameTotalWaitTime (IEEE 802.15.4-2006, 7.4.2) for these CSMA-CA
+ * attributes, in symbols:
+ *
+ *     (sum of 2^(macMinBE + k) for k = 0..m-1
+ *      + (2^macMaxBE - 1) * (macMaxCSMABackoffs - m)) * aUnitBackoffPeriod
+ *     + phyMaxFrameDuration
+ *
+ * where m is the smaller of macMaxBE - macMinBE and macMaxCSMABackoffs: the
+ * worst case of CSMA-CA, every backoff the longest its exponent allows, the
+ * exponent growing from macMinBE to macMaxBE and then staying there. maxBe
+ * is at least minBe (mac_pibNvInit sees to it). The PIB attribute is sixteen
+ * bits, so a larger result is clamped.
+ */
+static u16 mac_frameTotalWaitTime(u8 minBe, u8 maxBe, u8 maxCsmaBackoffs)
+{
+	u32 slots = 0;
+	u32 symbols;
+	u8  growing;
+	u8  i;
+
+	growing = maxBe - minBe;
+
+	if (growing > maxCsmaBackoffs) {
+		growing = maxCsmaBackoffs;
+	}
+
+	for (i = 0; i < growing; i++) {
+		slots += 1u << (minBe + i);
+	}
+
+	slots += ((1u << maxBe) - 1) * (u32)(maxCsmaBackoffs - growing);
+
+	symbols = slots * MAC_UNIT_BACKOFF_PERIOD_SYMBOLS
+	          + MAC_PHY_MAX_FRAME_DURATION_SYMBOLS;
+
+	if (symbols > 0xffff) {
+		symbols = 0xffff;
+	}
+
+	return symbols;
+}
 
 /*
  * Set the radio channel: record it in the MAC context, then tune the radio.
@@ -225,69 +290,44 @@ void tl_zbMaxTxConfirmCb(void *pBuf, u8 status)
 }
 
 /*
- * Load the MAC PIB defaults if useDefaults is non-zero, work out
- * macMaxFrameTotalWaitTime, and tune the radio to the PIB's channel.
+ * Load the MAC PIB defaults if useDefaults is non-zero, work out the
+ * attributes that follow from the PHY and from the others, and tune the
+ * radio to the PIB's channel.
  *
- * Without useDefaults the PIB restored from NV is kept and only the radio is
- * retuned. With it the PIB takes macPibDefault, an IEEE address is
- * generated, and both sequence numbers (macDSN and macBSN) are randomised,
- * so that frames sent after a restart are not mistaken by a neighbour for
- * duplicates still in its rejection table.
+ * Without useDefaults the PIB restored from NV is kept. With it the PIB
+ * takes macPibDefault, an IEEE address is generated, and both sequence
+ * numbers (macDSN and macBSN) are randomised, so that frames sent after a
+ * restart are not mistaken by a neighbour for duplicates still in its
+ * rejection table.
  *
- * macMaxFrameTotalWaitTime depends on three other attributes, so it is
- * derived rather than stored. The sum is the worst case of CSMA-CA (IEEE
- * 802.15.4-2006, 7.4.2): every attempt backing off the maximum its exponent
- * allows. The exponent grows from macMinBE to macMaxBE and then stops, so
- * the sum has two parts -- m growing attempts, where m is the smaller of
- * macMaxBE - macMinBE and macMaxCSMABackoffs, and the remaining attempts all
- * at the ceiling. The standard multiplies that sum by aUnitBackoffPeriod and
- * adds phyMaxFrameDuration; this stack adds one and multiplies by 296
- * instead. The result is in symbols: mac_indirect_data.c converts it to
- * time at 16 us a symbol.
- *
- * A macMaxBE below macMinBE is corrected in the PIB itself by raising it to
- * macMinBE, which leaves no growing part and every attempt at the same
- * exponent. The difference is clamped as an int before it is narrowed.
+ * Either way, macAckWaitDuration is set to the 2.4 GHz PHY's value and
+ * macMaxFrameTotalWaitTime derived from macMinBE, macMaxBE and
+ * macMaxCSMABackoffs (mac_frameTotalWaitTime), so that neither depends on
+ * what an older default or NV image held. macMaxFrameTotalWaitTime is in
+ * symbols: mac_indirect_data.c converts it to time at 16 us a symbol. A
+ * macMaxBE below macMinBE is first corrected in the PIB itself by raising it
+ * to macMinBE, which leaves every backoff at the same exponent.
  */
 void mac_pibNvInit(u8 useDefaults)
 {
 	if (useDefaults) {
-		u8  growing;
-		u32 slots;
-		int i;
-		int diff;   /* clamped before it is narrowed */
-
 		memcpy(&g_zbInfo.macPib, &macPibDefault, sizeof(tl_zb_mac_pib_t));
 
 		generateIEEEAddr();
 
 		g_zbInfo.macPib.seqNum       = drv_u32Rand();
 		g_zbInfo.macPib.beaconSeqNum = drv_u32Rand();
-
-		if (g_zbInfo.macPib.maxBe < g_zbInfo.macPib.minBe) {
-			g_zbInfo.macPib.maxBe = g_zbInfo.macPib.minBe;
-		}
-
-		diff = g_zbInfo.macPib.maxBe - g_zbInfo.macPib.minBe;
-
-		if (diff > g_zbInfo.macPib.maxCsmaBackoffs) {
-			diff = g_zbInfo.macPib.maxCsmaBackoffs;
-		}
-
-		growing = diff;
-
-		slots = 0;
-
-		for (i = 0; i < growing; i++) {
-			slots += 1 << (g_zbInfo.macPib.minBe + i);
-		}
-
-		slots += ((1 << g_zbInfo.macPib.maxBe) - 1)
-		         * (g_zbInfo.macPib.maxCsmaBackoffs - growing) + 1;
-
-		g_zbInfo.macPib.frameTotalWaitTime =
-			slots * MAC_FRAME_WAIT_SYMBOLS_PER_SLOT;
 	}
+
+	if (g_zbInfo.macPib.maxBe < g_zbInfo.macPib.minBe) {
+		g_zbInfo.macPib.maxBe = g_zbInfo.macPib.minBe;
+	}
+
+	g_zbInfo.macPib.ackWaitDuration = MAC_ACK_WAIT_DURATION_SYMBOLS;
+
+	g_zbInfo.macPib.frameTotalWaitTime =
+		mac_frameTotalWaitTime(g_zbInfo.macPib.minBe, g_zbInfo.macPib.maxBe,
+		                       g_zbInfo.macPib.maxCsmaBackoffs);
 
 	tl_zbMacChannelSet(g_zbInfo.macPib.phyChannelCur);
 }
@@ -326,9 +366,10 @@ void mac_appIndCbRegister(mac_appIndCb_t *cb)
  * The beacon is copied further up the same 192-byte buffer, past where the
  * 48-byte notification is written over the front, and the notification is
  * filled in from the copy and the parsed header and posted to NWK. During
- * an active scan the beacon is also recorded with tl_zbMacActiveScanListAdd
- * (twice, if a helper sets macAutoRequest in the meantime). Anything
- * malformed, and any beacon while macAutoRequest is set, is freed.
+ * an active or passive scan the beacon is also recorded with
+ * tl_zbMacActiveScanListAdd (twice, if a helper sets macAutoRequest in the
+ * meantime). Anything malformed, and any beacon while macAutoRequest is
+ * set, is freed.
  */
 void tl_zbPhyIndication(void *arg, tl_zb_mac_mhr_t *pMhr, u8 hdrLen)
 {
@@ -428,7 +469,8 @@ void tl_zbPhyIndication(void *arg, tl_zb_mac_mhr_t *pMhr, u8 hdrLen)
 		pBeacon->psdu = copy + offset;
 		tl_zbPrimitivePost(1, 76, pBeacon);
 
-		if (g_zbMacCtx.status == 2) {
+		if (g_zbMacCtx.status == ZB_MAC_STATE_ACTIVE_SCAN
+		   || g_zbMacCtx.status == ZB_MAC_STATE_PASSIVE_SCAN) {
 			tl_zbMacActiveScanListAdd(0);
 		}
 		if (likely(!g_zbInfo.macPib.autoReq)) {
@@ -441,7 +483,8 @@ void tl_zbPhyIndication(void *arg, tl_zb_mac_mhr_t *pMhr, u8 hdrLen)
 		drop = 0;
 	}
 
-	if (unlikely(g_zbMacCtx.status == 2)) {
+	if (unlikely(g_zbMacCtx.status == ZB_MAC_STATE_ACTIVE_SCAN
+	            || g_zbMacCtx.status == ZB_MAC_STATE_PASSIVE_SCAN)) {
 		tl_zbMacActiveScanListAdd(0);
 	}
 	if (likely(!drop)) {

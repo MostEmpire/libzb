@@ -98,6 +98,13 @@ extern aps_pib_attributes_t aps_ib __attribute__((aligned(4)));
 #define SYS_EXCEPTTION_ZB_SS_KEY_INDEX  0x40
 
 /*
+ * The exception posted when a caller asks for something it may not (ev.h's
+ * SYS_EXCEPTTION_COMMON_PARAM_ERROR): here, a security-mode change on a
+ * running network.
+ */
+#define SYS_EXCEPTTION_COMMON_PARAM_ERROR   4
+
+/*
  * security_service.h. The security timeout period: how long a pending key
  * exchange may take (ss_devKeyPairTimeoutCb). The same for every device and
  * never reconfigured.
@@ -288,12 +295,11 @@ void ss_zdoNwkKeySwitch(u8 seqNum)
  * trust-centre link key, and a distributed one cannot. ss_apsmeRequestKeyReq
  * reads it and returns immediately when it is clear.
  *
- * The exception is a sanity check on the caller, not a failure path. Once
- * this device is authenticated its trust centre address is either zero or all
- * ones; anything else means the mode is being changed underneath a network
- * that is already running. The exception (posted with the neighbour-table
- * code, SYS_EXCEPTTION_ZB_NWK_NEIGHBOR_TABLE) is raised and the mode is then
- * set anyway.
+ * Once this device is authenticated with a trust centre whose address it
+ * has learned (neither zero nor all ones), the mode cannot change: that
+ * would wipe or replace the address of the trust centre the network is
+ * running under. Such a call is refused -- nothing is changed -- and
+ * reported as a parameter error (SYS_EXCEPTTION_COMMON_PARAM_ERROR).
  *
  * A mode that is neither returns without touching anything.
  */
@@ -303,7 +309,9 @@ void ss_securityModeSet(u8 mode)
 		if (memcmp(ss_ib.trust_center_address, g_zero_addr, EXT_ADDR_LEN)
 		    && memcmp(ss_ib.trust_center_address, g_invalid_addr, EXT_ADDR_LEN)) {
 			sys_exceptionPost(SS_SECURITY_MODE_SET_LINE,
-			                  SYS_EXCEPTTION_ZB_NWK_NEIGHBOR_TABLE);
+			                  SYS_EXCEPTTION_COMMON_PARAM_ERROR);
+
+			return;
 		}
 	}
 

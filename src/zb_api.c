@@ -241,8 +241,7 @@ void zb_routerStart(void)
  *
  * Saving is posted as a task rather than done here, because this can be
  * called from the network layer and a flash write is not something to do on
- * that stack. zb_info_save takes no argument; the task queue calls every
- * task through a one-argument callback type, hence the cast.
+ * that stack.
  */
 void zdo_nlmeChannelShift(u8 channel)
 {
@@ -252,7 +251,7 @@ void zdo_nlmeChannelShift(u8 channel)
 
 	tl_zbMacChannelSet(channel);
 
-	tl_zbTaskPost((void (*)(void *))zb_info_save, 0);
+	tl_zbTaskPost(zb_info_save, 0);
 }
 
 /*

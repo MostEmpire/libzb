@@ -32,14 +32,11 @@
 #include "fw.h"
 
 /*
- * Takes no argument. aps_data.c and zdo_nwk_manager.c declare it as
- * `void (u8)' instead, and their call sites load an unused argument
- * register. aps_data.c does not include this header; zdo_nwk_manager.c
- * defines ZB_INFO_SAVE_OWN_DECL to skip this declaration.
+ * Save g_zbInfo to NV. The argument is unused; it gives the function the
+ * task callback type, so it can be posted with tl_zbTaskPost as it is, and
+ * it matches the SDK's declaration (zb_common.h).
  */
-#ifndef ZB_INFO_SAVE_OWN_DECL
-void zb_info_save(void);
-#endif
+void zb_info_save(void *arg);
 void zb_reset(void);
 void zb_init(void);
 void zb_nwkKeySet(void);

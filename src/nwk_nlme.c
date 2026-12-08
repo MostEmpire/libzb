@@ -229,8 +229,8 @@ typedef struct {
  * still running, and being joined, which is a network this request has no
  * standing to abandon -- leaving is a different primitive with different
  * consequences for the parent. Either way the confirmation goes back
- * immediately and nothing is touched -- with status SUCCESS, not a refusal
- * code, so the caller cannot tell a refused reset from a warm one.
+ * immediately with NWK_STATUS_INVALID_REQUEST and nothing is touched, so the
+ * caller can tell a refused reset from a completed one.
  *
  * A warm start resets only the additions to the neighbour table and confirms
  * at once. The point of warm is that the MAC keeps its PIB: the device stays on
@@ -266,7 +266,7 @@ void tl_zbNwkNlmeResetRequestHandler(void *arg)
 			g_zbNwkCtx.state = NLME_STATE_RESET;
 		}
 	} else {
-		((nlme_reset_cnf_t *)arg)->status = NWK_STATUS_SUCCESS;
+		((nlme_reset_cnf_t *)arg)->status = NWK_STATUS_INVALID_REQUEST;
 
 		tl_zbTaskPost(zdo_reset_confirm_cb, arg);
 	}

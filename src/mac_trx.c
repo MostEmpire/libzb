@@ -122,12 +122,11 @@
 #define MAC_HDR_AFTER_DST_PANID     5
 
 /*
- * The transmit state machine's timings: the acknowledgement wait, the
- * shortest backoff, and the backoff period (aUnitBackoffPeriod, 20 symbols
- * of 16 us).
+ * The transmit state machine's timings: one symbol of the 2.4 GHz PHY, in
+ * which the PIB's macAckWaitDuration is given, and the backoff period
+ * (aUnitBackoffPeriod, 20 symbols).
  */
-#define MAC_ACK_WAIT_US 2000
-#define MAC_MIN_BACKOFF_US 200
+#define MAC_SYMBOL_US 16
 #define MAC_BACKOFF_PERIOD_US 320
 
 /*
@@ -139,6 +138,18 @@ mac_timerEvt_t g_macTimerEvt __attribute__((aligned(4)));
 void *g_pTxQueue;
 u8 tx_fifo_rptr;
 u8 tx_fifo_wptr;
+
+/*
+ * The length of one CSMA-CA backoff (IEEE 802.15.4-2006, 7.5.1.4, step 2),
+ * in microseconds: a random whole number of unit backoff periods in
+ * 0..2^be - 1. The low be bits of the random word rnd give the count, which
+ * is uniform over the range because its size is a power of two. be is at
+ * most macMaxBE, 8.
+ */
+static u32 mac_csmaBackoffUs(u8 be, u32 rnd)
+{
+	return (rnd & ((1u << be) - 1)) * MAC_BACKOFF_PERIOD_US;
+}
 
 /*
  * The acknowledgement wait has run out: post ACK_RETRY to the transmit state
@@ -303,16 +314,12 @@ void zb_macTimerEventProc(void)
 
 /*
  * The end of a CSMA-CA backoff (hardware timer callback, or called directly
- * for the first attempt): assess the channel and transmit, or post
- * CSMA_BUSY to the transmit state machine to back off again. arg is the
- * descriptor and is not read. Returns -1 on every path: the timer must not
- * fire again.
- *
- * A busy channel defers the frame only while macMaxCSMABackoffs is
- * non-zero; with it zero the assessment is made and ignored (mac_trxTask
- * fails the frame before getting here in that case). The assessment always
- * happens, because rf_performCCA also records the sample rfInitTimerCb
- * adapts the CCA threshold from.
+ * after a backoff of zero periods): assess the channel and transmit, or post
+ * CSMA_BUSY to the transmit state machine, which backs off again or gives
+ * up (IEEE 802.15.4-2006, 7.5.1.4, steps 3 and 4). arg is the descriptor and
+ * is not read. Returns -1 on every path: the timer must not fire again.
+ * rf_performCCA also records the sample rfInitTimerCb adapts the CCA
+ * threshold from.
  *
  * The interrupt mask is released between starting the transmission and
  * arming the transmit-interrupt timer, so the transmit interrupt is not held
@@ -326,8 +333,7 @@ s32 mac_csmaStart(void *arg)
 
 	saved = drv_disable_irq();
 
-	if (unlikely(rf_performCCA() != PHY_CCA_IDLE
-	            && g_zbInfo.macPib.maxCsmaBackoffs)) {
+	if (unlikely(rf_performCCA() != PHY_CCA_IDLE)) {
 		drv_restore_irq(saved);
 
 		tl_zbTaskPost(mac_trxTask, (void *)MAC_TX_EV_CSMA_BUSY);
@@ -526,8 +532,8 @@ typedef struct {
  *
  * A frame no longer than its own header carries nothing and is dropped. The
  * scans filter what gets through: an energy scan takes no frames at all, an
- * active scan only beacons, and an orphan scan only the coordinator
- * realignment command. Any other state takes every frame.
+ * active or passive scan only beacons, and an orphan scan only the
+ * coordinator realignment command. Any other state takes every frame.
  *
  * The source address is copied by mode: eight bytes when extended, the
  * halfword when short.
@@ -574,6 +580,7 @@ void mac_rxDataParse(void *arg)
 	 */
 	switch (g_zbMacCtx.status) {
 	case ZB_MAC_STATE_ACTIVE_SCAN:
+	case ZB_MAC_STATE_PASSIVE_SCAN:
 		accept = (frameType == MAC_FRAME_BEACON);
 		break;
 	case ZB_MAC_STATE_ORPHAN_SCAN:
@@ -847,13 +854,14 @@ u8 mac_getTrxState(void)
 }
 
 /*
- * Is the MAC busy (mac_trx_api.h)? It is during an active or orphan scan,
- * while an indirect-data timer is armed, while a frame is in flight, and while
- * the transmit ring still holds frames.
+ * Is the MAC busy (mac_trx_api.h)? It is during an active, passive or
+ * orphan scan, while an indirect-data timer is armed, while a frame is in
+ * flight, and while the transmit ring still holds frames.
  */
 bool tl_zbMacStateBusy(void)
 {
 	if (g_zbMacCtx.status == ZB_MAC_STATE_ACTIVE_SCAN
+	   || g_zbMacCtx.status == ZB_MAC_STATE_PASSIVE_SCAN
 	   || g_zbMacCtx.status == ZB_MAC_STATE_ORPHAN_SCAN) {
 		return TRUE;
 	}
@@ -875,22 +883,24 @@ bool tl_zbMacStateBusy(void)
  * byte 1 and its frame pending bit in byte 2. The descriptor being sent is
  * captured on entry.
  *
- *   IDLE or RETRY + NEW_DATA: start CSMA-CA. From IDLE, record the frame's
- *     sequence number and acknowledgement request, reset the retry count and
- *     load the frame into the radio; a retry reuses the loaded frame. NB = 0,
- *     BE = macMinBE.
- *   CSMA + CSMA_BUSY: another CSMA attempt.
+ *   IDLE or RETRY + NEW_DATA: start unslotted CSMA-CA (IEEE 802.15.4-2006,
+ *     7.5.1.4). From IDLE, record the frame's sequence number and
+ *     acknowledgement request, reset the retry count and load the frame into
+ *     the radio; a retry reuses the loaded frame. NB = 0, BE = macMinBE, then
+ *     a backoff.
+ *   CSMA + CSMA_BUSY: the channel was busy. NB and BE are raised, BE no
+ *     higher than macMaxBE; once NB exceeds macMaxCSMABackoffs the frame is
+ *     confirmed CHANNEL_ACCESS_FAILURE, otherwise another backoff follows.
  *
- *   A CSMA attempt fails the frame with CHANNEL_ACCESS_FAILURE once
- *   macMaxCSMABackoffs attempts are used up. The first attempt assesses the
- *   channel at once, with no backoff; later ones wait a random number of
- *   backoff periods, rand % (2^BE - 1), at least 200 us, on hardware timer 3,
- *   then BE is raised towards macMaxBE. The standard draws the backoff from
- *   0..2^BE - 1 before every assessment, the first included.
+ *   A backoff waits a random number of unit backoff periods in 0..2^BE - 1
+ *   (mac_csmaBackoffUs) on hardware timer 3 before the channel assessment,
+ *   the first assessment included; a draw of zero assesses at once. Should
+ *   the timer refuse, an exception is posted and the frame is confirmed
+ *   CHANNEL_ACCESS_FAILURE, so the transmit path does not stall.
  *
  *   UNDERWAY + SEND_SUCC: the frame is out. Without an acknowledgement
  *     request it is confirmed SUCCESS; with one, the one-shot timer is armed
- *     for MAC_ACK_WAIT_US and the state becomes WAIT_ACK.
+ *     for macAckWaitDuration and the state becomes WAIT_ACK.
  *   UNDERWAY + SEND_FAIL: the transmit interrupt never came; confirmed
  *     MAC_TX_ABORTED.
  *   WAIT_ACK + ACK_RECV: confirmed SUCCESS, with the acknowledgement's frame
@@ -923,46 +933,35 @@ void mac_trxTask(void *arg)
 		mac_trx_vars.state = MAC_TX_CSMA;
 		mac_trx_vars.unusedAfterState = 0;
 
-		/* A CSMA attempt; also entered from the CSMA-busy case below. */
-	csma_attempt:
-		previous = mac_trx_vars.backoffCount++;
-		if (g_zbInfo.macPib.maxCsmaBackoffs <= previous) {
-			g_sysDiags.macTxCcaFail++;
-			mac_trx_vars.state = MAC_TX_DONE;
-			desc->status = MAC_STA_CHANNEL_ACCESS_FAILURE;
-			mac_sendTxCnf(desc);
-			return;
-		}
+		/* A backoff and CCA; also entered from the CSMA-busy case below. */
+	csma_backoff:
 		if (rf_TrxStateGet() != RF_STATE_RX) {
 			rf_setTrxState(RF_STATE_RX);
 		}
-		if (mac_trx_vars.backoffCount == 1) {
-			mac_csmaStart(desc);
-			return;
-		}
-		delay = 0;
-		if (mac_trx_vars.backoffExponent) {
-			delay = ((u32)(u16)drv_u32Rand() % ((1u << mac_trx_vars.backoffExponent) - 1))
-				* MAC_BACKOFF_PERIOD_US;
-		}
+		delay = mac_csmaBackoffUs(mac_trx_vars.backoffExponent, drv_u32Rand());
 		if (!delay) {
-			delay = MAC_MIN_BACKOFF_US;
-		}
-		if (drv_hwTmr_set(3, delay, mac_csmaStart, desc)) {
-			/*
-			 * Interrupts are left disabled after this error is
-			 * reported.
-			 */
-			drv_disable_irq();
+			mac_csmaStart(desc);
+		} else if (drv_hwTmr_set(3, delay, mac_csmaStart, desc)) {
 			sys_exceptionPost(294, 33);
+			mac_trx_vars.state = MAC_TX_DONE;
+			desc->status = MAC_STA_CHANNEL_ACCESS_FAILURE;
+			mac_sendTxCnf(desc);
 		}
-		mac_trx_vars.backoffExponent = mac_trx_vars.backoffExponent < g_zbInfo.macPib.maxBe
-			? mac_trx_vars.backoffExponent + 1 : g_zbInfo.macPib.maxBe;
 		return;
 	}
 	if (state == MAC_TX_CSMA) {
 		if (event == MAC_TX_EV_CSMA_BUSY) {
-			goto csma_attempt;
+			mac_trx_vars.backoffCount++;
+			mac_trx_vars.backoffExponent = mac_trx_vars.backoffExponent < g_zbInfo.macPib.maxBe
+				? mac_trx_vars.backoffExponent + 1 : g_zbInfo.macPib.maxBe;
+			if (mac_trx_vars.backoffCount > g_zbInfo.macPib.maxCsmaBackoffs) {
+				g_sysDiags.macTxCcaFail++;
+				mac_trx_vars.state = MAC_TX_DONE;
+				desc->status = MAC_STA_CHANNEL_ACCESS_FAILURE;
+				mac_sendTxCnf(desc);
+				return;
+			}
+			goto csma_backoff;
 		}
 		return;
 	}
@@ -979,7 +978,8 @@ void mac_trxTask(void *arg)
 					sys_exceptionPost(104, 35);
 				} else {
 					g_macTimerEvt.pFunc = (s32 (*)(void))mac_ackWaitingTimerCb;
-					g_macTimerEvt.expireTime = reg_system_tick + sysTimerPerUs * MAC_ACK_WAIT_US;
+					g_macTimerEvt.expireTime = reg_system_tick + sysTimerPerUs * MAC_SYMBOL_US
+					* g_zbInfo.macPib.ackWaitDuration;
 					g_macTimerEvt.armed = 2;
 				}
 				drv_restore_irq(saved);

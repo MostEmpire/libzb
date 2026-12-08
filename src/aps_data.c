@@ -82,6 +82,7 @@
 /* This unit sees the AIB 4-aligned. */
 extern aps_pib_attributes_t aps_ib __attribute__((aligned(4)));
 #include "zb_info.h"
+#include "zb_initialize.h"     /* zb_info_save */
 #include "sdk_zb_config.h"
 #include "nwk_primitives.h"
 #include "zb_buffer_model.h"
@@ -817,13 +818,6 @@ void apsDataFragmentRcvWinClear(void)
 }
 
 /*
- * zb_info_save is declared here taking a u8, against zb_initialize.c's
- * `(void)': the call below passes an argument that the function ignores.
- * This unit therefore does not include zb_initialize.h.
- */
-void  zb_info_save(u8 unused);
-
-/*
  * A transmission has been confirmed (APSDE-DATA.confirm). Either the
  * application wanted to know, or the APS did; the handle says which.
  *
@@ -1305,11 +1299,8 @@ s32 bindingTxBack(void *arg)
  *
  * The three flag arguments are what the request does not say: whether an
  * acknowledgement is wanted, whether the destination has no short address
- * yet, and whether this is inter-PAN. Each is stored into a one-bit field,
- * so only its low bit counts. ss_apsTunnelCmdHandle passes
- * `pAsdu[9] & 0x40' as ackRequired, which is 0 or 0x40 and never 1, so a
- * tunnelled command never asks for an acknowledgement, whatever its inner
- * header says; this is Telink's behaviour.
+ * yet, and whether this is inter-PAN. Each is stored into a one-bit field;
+ * callers pass each flag as 0 or 1.
  *
  * The two timers are loaded from the configured limits and are not the
  * same limit. The acknowledgement timer is one expiry, because one attempt
@@ -1584,22 +1575,18 @@ typedef struct {
  * A slot of the receive window is complete (state RCVING): fold its blocks
  * into the reassembly buffer.
  *
- * Each block is first turned into an indication (aps_indPrimBuild). The
- * first block of a transfer (the slot's firstBlock is zero) does two things
- * the rest do not: its length becomes the window's block size, used from
- * then on to place every block, and its indication is copied into the
- * reassembly buffer, so the finished transfer arrives with the addressing,
- * cluster and security of the fragment that opened it.
+ * Each block is first turned into an indication (aps_indPrimBuild). Block
+ * zero of the transfer (the first of the slot whose firstBlock is zero) does
+ * two things the rest do not: its length becomes the window's block size,
+ * used from then on to place every block, and its indication is copied into
+ * the reassembly buffer, so the finished transfer arrives with the
+ * addressing, cluster and security of the fragment that opened it. Every
+ * block but the last of a transfer has that size (Zigbee spec 2.2.8.4.5),
+ * so the shorter last block never sets it.
  *
- * Each block's payload is copied in and its length added to the running
- * total; the block's buffer is then released and `blockRcvd' counts up.
- * The slot itself is cleared when the walk ends.
- *
- * The destination pointer accumulates: pDst starts at the payload and has
- * (firstBlock + i) * blockSize added for each block, rather than being set
- * to payload + (firstBlock + i) * blockSize. That places blocks correctly
- * only while a slot holds at most two blocks; a third lands a block too far
- * along. This is Telink's behaviour.
+ * Block n's payload is copied to n * blockSize into the payload area and its
+ * length added to the running total; the block's buffer is then released
+ * and `blockRcvd' counts up. The slot itself is cleared when the walk ends.
  *
  * Then `blockRcvd' against `blockNum': equal means complete, and the buffer
  * is handed to af_aps_data_fragment_entry and the window torn down. Greater
@@ -1629,8 +1616,6 @@ void apsRcvingWindowHandling(aps_fragment_rcv_slot_t *pSlot)
 	}
 
 	if (likely(pSlot->blockCnt)) {
-		pDst = pBuf->payload;
-
 		for (i = 0; i < pSlot->blockCnt; i++) {
 			if (!pSlot->pBlock[i]) {
 				continue;
@@ -1640,7 +1625,7 @@ void apsRcvingWindowHandling(aps_fragment_rcv_slot_t *pSlot)
 
 			pInd = pSlot->pBlock[i];
 
-			if (pSlot->firstBlock == 0) {
+			if (pSlot->firstBlock + i == 0) {
 				g_apsDataFragmentRcvWin.blockSize =
 				        pInd->asduLength;
 
@@ -1648,8 +1633,8 @@ void apsRcvingWindowHandling(aps_fragment_rcv_slot_t *pSlot)
 				       sizeof(aps_data_ind_t));
 			}
 
-			pDst += (pSlot->firstBlock + i)
-			        * g_apsDataFragmentRcvWin.blockSize;
+			pDst = pBuf->payload + (pSlot->firstBlock + i)
+			       * g_apsDataFragmentRcvWin.blockSize;
 
 			memcpy(pDst, pInd->asdu, pInd->asduLength);
 
@@ -2321,10 +2306,10 @@ void aps_txCacheConfirm(void *arg, u32 status)
  * extended header for a fragment and the auxiliary security header.
  *
  * A secured group or broadcast frame, an unknown destination IEEE address
- * or a failed encryption ends in APS_STATUS_SECURITY_FAIL (0xad) without
- * freeing the buffer (after a failed encryption it belongs to the security
- * code; on the other two paths nothing frees it); a fragment instead moves
- * on to the next block. A refusal by the transmit cache confirms the frame and
+ * or a failed encryption ends in APS_STATUS_SECURITY_FAIL (0xad). After a
+ * failed encryption the buffer belongs to the security code, which reuses it
+ * for a network-status indication; on the other two paths it is freed here.
+ * A fragment instead moves on to the next block. A refusal by the transmit cache confirms the frame and
  * releases the buffer (a fragment moves on). A fragment's cache entry is
  * recorded in the transmit window, with its block number.
  */
@@ -2488,10 +2473,12 @@ void aps_data_request(void *arg)
 	if (frameControl & 0x20) {
 		u8 *destination;
 		if (frameControl & 12)
-			goto security_failed;
+			goto security_rejected;
 		destination = missingAddress ? network.ieeAddr
 									 : tl_zbExtAddrPtrByShortAddr(network.dstAddr);
-		if (!destination || ss_apsSecureFrame(arg, headerLength, auxOffset, destination) == 1)
+		if (!destination)
+			goto security_rejected;
+		if (ss_apsSecureFrame(arg, headerLength, auxOffset, destination) == 1)
 			goto security_failed;
 	}
 	entry = apsTxDataPost(ackRequired, missingAddress, interPan, arg, &confirmation);
@@ -2516,6 +2503,11 @@ security_failed:
 	confirmation.status = 0xad;
 	aps_conf(&confirmation);
 	return;
+security_rejected:
+	if (fragment)
+		goto next_fragment;
+	confirmation.status = 0xad;
+	goto rejected;
 next_fragment:
 	tl_zbTaskPost(aps_data_fragment, 0);
 	return;

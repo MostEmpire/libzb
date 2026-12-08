@@ -15,7 +15,7 @@ centre exchanges) and the Green Power stubs.
   acknowledgement waits, the receive filter the radio interrupt calls),
   `mac_common.c` (MAC header build and parse), `mac_data.c` (MCPS-DATA),
   `mac_mlme.c` (MLME requests and received MAC commands), `mac_scan.c`
-  (energy-detect, active and orphan scans), `mac_associate.c` (association
+  (energy-detect, active, passive and orphan scans), `mac_associate.c` (association
   and disassociation), `mac_cr_coordinator.c` (beacons and coordinator
   realignment), `mac_indirect_data.c` (the pending-data queue for sleeping
   children, and polling a parent).
@@ -111,25 +111,17 @@ The comments in each file give the details. Among the less obvious points:
   request or frame. A field the producer does not set keeps the bytes that
   were there; the type headers say which (for instance the `panId` of an
   MLME-COMM-STATUS.indication).
-- **CSMA-CA differs from the standard.** The first attempt assesses the
-  channel at once, with no backoff, and later backoffs are drawn from
-  `rand % (2^BE - 1)` backoff periods rather than `0..2^BE - 1`.
-  `macMaxFrameTotalWaitTime` is the backoff sum plus one, times 296
-  symbols, rather than the standard's sum times `aUnitBackoffPeriod` plus
-  `phyMaxFrameDuration`.
-- **Scan durations above 7 are refused**, and passive scans are not
-  supported.
-- **`g_zbNwkCtx.joined_pro` means the opposite of its name**: it is set when
-  the device joined a non-PRO (stack profile 1) network as an end device,
-  and it stops the MAC answering beacon requests, association requests and
-  start requests.
-- **The short address of any association response** goes into the MAC PIB,
-  whatever the response's status.
-- **`zdo_nwkUpdateNotifyRespSend` copies a whole 224-byte
-  MLME-SCAN.confirm**, 16 bytes beyond the end of a 208-byte pool slot
-  (`mac_scan.h`).
-- **A hardware-timer failure during CSMA-CA** posts an exception and leaves
-  interrupts disabled.
+- **CSMA-CA follows IEEE 802.15.4-2006 (7.5.1.4).** Every clear-channel
+  assessment is preceded by a random backoff of 0..2^BE-1 unit backoff
+  periods; the acknowledgement wait is macAckWaitDuration (54 symbols,
+  864 us) and macMaxFrameTotalWaitTime is computed as in 7.4.2. The
+  2.4 GHz values are set by `mac_pibNvInit`, over any older value restored
+  from NV.
+- **Scans** accept durations 0..14; a passive scan listens for beacons
+  without sending a beacon request.
+- **`g_zbNwkCtx.joined_pro`** is set when this PRO device joined a network
+  of another stack profile and so acts as an end device; it stops the MAC
+  answering beacon requests, association requests and start requests.
 
 ## Conventions
 
@@ -157,5 +149,5 @@ than one line.
 - `factory-original` — the code as the outlet firmware's factory-original
   build uses it (tag `exact-1.0`). It is not changed in ways that change the
   generated code.
-- `master` — the maintained version, where the issues in `ISSUES.md`
-  get fixed. At present it is the same code.
+- `master` — the maintained version: the defects `factory-original` keeps
+  are fixed here.

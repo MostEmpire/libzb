@@ -756,9 +756,9 @@ const nwk_event_handler_t g_zbHighEventFromNwkTbl[HIGH_EVENT_FROM_NWK_NUM] = {
  * still gets found. The two null entries in the from-high table are the NLME
  * get and set requests, numbered by the spec and not answered here.
  *
- * Nothing frees the buffer on a miss: a primitive with no handler (including
- * an NLME-GET or NLME-SET request) is left allocated. Everything the stack
- * itself posts is in one of these tables.
+ * A primitive no entry handles (an NLME-GET or NLME-SET request, or an
+ * MLME-DISASSOCIATE indication or confirm, none of which this layer
+ * answers) is freed, since nothing else will ever take the buffer back.
  */
 void tl_zbNwkTaskProc(void)
 {
@@ -781,6 +781,10 @@ void tl_zbNwkTaskProc(void)
 
 			i++;
 		}
+
+		if (i == NWK_EVENT_FROM_HIGH_NUM) {
+			zb_buf_free(task.data);
+		}
 	}
 
 	if (tl_zbTaskQPop(TL_Q_MAC2NWK, &task) && task.data) {
@@ -798,6 +802,10 @@ void tl_zbNwkTaskProc(void)
 
 			i++;
 		}
+
+		if (i == NWK_EVENT_FROM_MAC_NUM) {
+			zb_buf_free(task.data);
+		}
 	}
 
 	if (tl_zbTaskQPop(TL_Q_NWK2HIGH, &task) && task.data) {
@@ -814,6 +822,10 @@ void tl_zbNwkTaskProc(void)
 			}
 
 			i++;
+		}
+
+		if (i == HIGH_EVENT_FROM_NWK_NUM) {
+			zb_buf_free(task.data);
 		}
 	}
 }

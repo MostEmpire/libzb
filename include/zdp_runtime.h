@@ -73,10 +73,7 @@ typedef struct {
  * End_Device_Bind_req). Two devices have to ask within a window of each
  * other, so the first one's request is parked in ed_binding_ctx until the
  * second arrives or the timer gives up. Fifty bytes, cleared as a whole when
- * either happens.
- *
- * The matcher does not bound its index into matchedCluster: a seventeenth
- * matching cluster is written over matchedCnt and unusedTail.
+ * either happens. The matcher stores at most sixteen matched clusters.
  */
 typedef struct {
 	void *pBuf;                     /* +0, first request, kept until matched or timed out */
@@ -87,7 +84,7 @@ typedef struct {
 	u16 addr2;                      /* +12 */
 	u8  ep2;                        /* +14 */
 	u8  secondSrcCnt;               /* +15 */
-	u16 matchedCluster[16];         /* +16, index not bounded by the matcher */
+	u16 matchedCluster[16];         /* +16 */
 	u8  matchedCnt;                 /* +48 */
 	u8  unusedTail;                 /* +49, cleared with the rest */
 } ed_binding_ctx_t;                /* 50 */

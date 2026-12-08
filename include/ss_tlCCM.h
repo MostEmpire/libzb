@@ -49,7 +49,7 @@ u8 ss_ccmDecryption(u8 *pKey, u8 *pNonce, u8 authLen, u8 *pAuth, u8 msgLen,
                     u8 *pMsg);
 u8 aes_ccmDecAuthTran(u8 micLen, u8 *pKey, u8 *pNonce, u8 *pMsg, u16 msgLen,
                       u8 *pAuth, u8 authLen, u8 *pMic);
-void ss_ttlMAC(u8 msgLen, u8 *pMsg, u8 *pKey, u8 *pOut);
+u8 ss_ttlMAC(u8 msgLen, u8 *pMsg, u8 *pKey, u8 *pOut);
 u8 tl_cryHashFunction(u8 *pIn, u8 inLen, u8 *pHash);
 void ss_tlChallengeGen(u8 *data, u8 len);
 

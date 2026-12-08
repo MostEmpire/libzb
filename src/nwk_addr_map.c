@@ -104,12 +104,13 @@ void tl_addrMappingForBind(u8 bindFlag, u16 idx)
  * Returns 0 on success, TL_RETURN_INVALID otherwise, or the status of
  * tl_zbNwkAddrMapAdd.
  *
- * The new entry is created with an all-zero IEEE address rather than with
- * `pExtAddr', which this function never reads. At the one call site, in
- * aps_data_indication_process, the argument is a literal zero, so reading it
- * would dereference null. What the caller knows at that point is the short
- * address; the IEEE address is filled in later, when a device announce or a
- * key exchange supplies it.
+ * The new entry gets `pExtAddr' as its IEEE address, or eight zero bytes
+ * (unknown) when `pExtAddr' is null, as at the one call site, in
+ * aps_data_indication_process: what the caller knows there is the short
+ * address, and the IEEE address is filled in later, when a device announce
+ * or a key exchange supplies it. tl_zbNwkAddrMapAdd never matches an entry
+ * by an unknown IEEE address, so each unmapped short address gets an entry
+ * of its own.
  */
 u8 tl_addrByShort(u16 shortAddr, u8 createIfAbsent, const u8 *pExtAddr,
                   u16 *pIdx)
@@ -128,7 +129,8 @@ u8 tl_addrByShort(u16 shortAddr, u8 createIfAbsent, const u8 *pExtAddr,
 		return TL_RETURN_INVALID;
 	}
 
-	return tl_zbNwkAddrMapAdd(shortAddr, g_zero_addr, pIdx);
+	return tl_zbNwkAddrMapAdd(shortAddr, pExtAddr ? pExtAddr : g_zero_addr,
+	                          pIdx);
 }
 
 /*
@@ -738,12 +740,18 @@ void tl_zbExtAddrByIdx(u16 idx, u8 *pExtAddr)
  * way, because a mapping that has just been created has no history worth
  * keeping.
  *
- * A known weakness, shared with Telink's library: repeated tl_addrByShort
- * calls for unmapped short addresses all land on the same entry. Each arrives
- * with `g_zero_addr' as the extended address, and the second one finds the
- * first one's entry by extended address, because that entry holds eight zero
- * bytes and tl_idxByExtAddr is a plain memcmp. The entry is reused and the
- * first device's short address is overwritten.
+ * An unknown extended address (null, or eight zero bytes) is not an identity
+ * and is never looked up: every entry still waiting for its IEEE address
+ * holds those same zero bytes, so a lookup by them would land on whichever
+ * of those entries comes first and overwrite another device's short address.
+ * With an unknown extended address the short address alone decides: its
+ * entry is returned unchanged if there is one, and a new entry is made
+ * otherwise.
+ *
+ * In the same way, a short address of NWK_ADDR_UNKNOWN (0xfffe) or above is a
+ * placeholder, not an identity: the binding table adds its devices with it
+ * before their short addresses are known. It is never looked up, and it never
+ * replaces a short address an entry already holds.
  */
 u8 tl_zbNwkAddrMapAdd(u16 shortAddr, const u8 *pExtAddr, u16 *pIdx)
 {
@@ -753,7 +761,22 @@ u8 tl_zbNwkAddrMapAdd(u16 shortAddr, const u8 *pExtAddr, u16 *pIdx)
 	u8  stShort;
 	u8  stExt;
 
-	stShort = tl_idxByShortAddr(&idxByShort, shortAddr);
+	if (shortAddr >= NWK_ADDR_UNKNOWN) {
+		stShort = 1;                          /* a placeholder: not found */
+	} else {
+		stShort = tl_idxByShortAddr(&idxByShort, shortAddr);
+	}
+
+	if (!pExtAddr || !memcmp(pExtAddr, g_zero_addr, 8)) {
+		if (!stShort) {
+			*pIdx = idxByShort;
+
+			return 0;
+		}
+
+		goto allocate;
+	}
+
 	stExt   = tl_idxByExtAddr(&idxByExt, (u8 *)pExtAddr);
 
 	*pIdx = idxByShort;
@@ -795,7 +818,9 @@ u8 tl_zbNwkAddrMapAdd(u16 shortAddr, const u8 *pExtAddr, u16 *pIdx)
 reuse:
 	memcpy(g_nwkAddrMap.addrMap[*pIdx].extAddr, pExtAddr, 8);
 
-	g_nwkAddrMap.addrMap[*pIdx].shortAddr = shortAddr;
+	if (shortAddr < NWK_ADDR_UNKNOWN) {
+		g_nwkAddrMap.addrMap[*pIdx].shortAddr = shortAddr;
+	}
 
 	return 0;
 

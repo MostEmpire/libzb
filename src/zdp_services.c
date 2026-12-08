@@ -538,11 +538,7 @@ s32 zdo_change_channel_cb(void *arg)
 	g_zbInfo.nwkNib.txTotal = 0;
 	g_zbInfo.nwkNib.txFail = 0;
 
-	/*
-	 * zb_info_save takes no argument; the task queue calls everything with
-	 * one, hence the cast.
-	 */
-	tl_zbTaskPost((void (*)(void *))zb_info_save, 0);
+	tl_zbTaskPost(zb_info_save, 0);
 
 	return -1;
 }
@@ -831,20 +827,11 @@ typedef struct {
  * is handed to zdo_end_device_bind_resp_send, which builds the answer inside
  * it.
  *
- * The endpoint check reads the wrong byte. The range it tests is one to 254,
- * the usable endpoint range, and a failure answers ZDP_INVALID_EP; but the
- * byte it reads is at ASDU offset nine, where the source endpoint of an
- * End_Device_Bind_req is at offset eleven -- offset nine is the seventh byte
- * of the eight-byte IEEE address. So a request whose IEEE address has 0x00 or
- * 0xff in that position is refused as though its endpoint were invalid, and
- * a request that really carries endpoint zero or 255 is accepted. This is
- * the behaviour of Telink's library, kept as it is.
- *
- * The invalid-endpoint path answers twice, the same way the no-match path
- * does, because the two share a tail -- and on that path the second answer
- * is built in ed_binding_ctx.pBuf, which is null when nothing has been
- * parked. The context is then cleared, dropping any parked request without
- * cancelling its timer.
+ * The request's source endpoint (ASDU offset eleven, after the sequence
+ * number, the binding target and the IEEE address) has to be in the usable
+ * range, one to 254. A request outside it is answered ZDP_INVALID_EP, once,
+ * to its own sender, and takes no part in the rendezvous: a request parked
+ * by another device stays parked with its timer running.
  */
 void zdo_endDeviceBindIndicate(void *arg)
 {
@@ -870,16 +857,11 @@ void zdo_endDeviceBindIndicate(void *arg)
 	pAsdu = pInd->asdu;
 	pReq  = (zdp_end_device_bind_req_t *)(pAsdu + 1);
 
-	if ((u8)(pAsdu[9] - 1) > (u8)(ZDP_ENDPOINT_MAX - 1)) {
-		status     = ZDP_INVALID_EP;
-		seqNum     = 0;
-		/*
-		 * No particular request is answered: the response goes to 0xffff,
-		 * the broadcast address.
-		 */
-		addr       = NWK_ADDR_NONE;
-		pendSeqNum = 0;
-		pendAddr   = NWK_ADDR_NONE;
+	if ((u8)(pReq->srcEndpoint - 1) > (u8)(ZDP_ENDPOINT_MAX - 1)) {
+		zdo_end_device_bind_resp_send(pInd, ZDP_INVALID_EP, pAsdu[0],
+		                              pInd->src_short_addr);
+
+		return;
 	} else if (!ed_binding_ctx.pBuf) {
 		/*
 		 * Nobody is waiting, so this request becomes the one that waits.
@@ -1208,8 +1190,8 @@ u8 zdo_bind_unbind_req(zdo_bindReq_t *pBindReq, zdo_req_t *pReq, u8 bind)
  * (the name keeps the __clone1 suffix GCC gave it) with ed_binding_ctx built
  * in, since every caller passed that one.
  *
- * Nothing bounds the collected list against its sixteen slots. The lists come
- * from a frame and the frame is trusted.
+ * The collected list has sixteen slots; matches beyond them are dropped, so a
+ * request listing more common clusters than that binds the first sixteen.
  *
  * The byte offsets into the lists are u8 and wrap at 256.
  */
@@ -1229,6 +1211,12 @@ static void zdo_cluster_list_match_process__clone1(u8 srcCnt, u8 *pSrcList,
 
 		for (j = 0, dstOff = 0; j < dstCnt; j++, dstOff += 2) {
 			if ((u16)(pDstList[dstOff] + (pDstList[dstOff + 1] << 8)) == clusterId) {
+				if (ed_binding_ctx.matchedCnt
+				    >= sizeof(ed_binding_ctx.matchedCluster)
+				       / sizeof(ed_binding_ctx.matchedCluster[0])) {
+					return;
+				}
+
 				ed_binding_ctx.matchedCluster[ed_binding_ctx.matchedCnt]
 					= clusterId;
 
@@ -1628,13 +1616,10 @@ typedef struct {
  *
  * Each of the four early exits frees what has been allocated by then.
  *
- * The overflow rewrite looks wrong: when more children match than fit in one
- * response, the leftover count is written to the request at +1 and the
- * leftover address is written at element (matched - kept) rather than
- * (matched - kept - 1), so the first element of the rewritten list keeps
- * whatever was there before. With a count of one, the address the next pass
- * reads is the stale element zero and not the one just written. This is the
- * behaviour of Telink's library, kept as it is.
+ * When more children match than fit in one response, the leftover count is
+ * written to the request at +1 and each leftover address goes to the list
+ * element it is numbered by, from element zero, so the next pass reads
+ * exactly the addresses this one could not send.
  */
 s32 zdo_parentAnnounceIndicateDelay(void *arg)
 {
@@ -1751,7 +1736,7 @@ s32 zdo_parentAnnounceIndicateDelay(void *arg)
 				pAsdu[1] = (u8)(matched - kept);
 
 				memcpy(pAsdu + 2
-				       + (matched - kept) * EXT_ADDR_LEN,
+				       + (matched - kept - 1) * EXT_ADDR_LEN,
 				       extAddr, EXT_ADDR_LEN);
 			}
 		}
@@ -2100,50 +2085,53 @@ void zdo_bind_toggle_action(void *arg)
 
 /*
  * Report the result of an energy scan to the network manager that asked for
- * it, in a Mgmt_NWK_Update_notify.
+ * it, in a Mgmt_NWK_Update_notify (Zigbee spec 2.4.4.3.9).
  *
- * The scan result is copied off the buffer whole before anything is built,
- * because the notify is built back into that same buffer -- as
- * aps_indPrimBuild does. Two hundred and twenty-four bytes, the scan confirm
- * as the network layer hands it over; the copy extends 16 bytes beyond the
- * 208-byte buffer it is read from.
+ * The status and the energy readings are copied off the buffer before
+ * anything is built, because the notify is built back into that same buffer
+ * -- as aps_indPrimBuild does. Only what the notify uses is copied: the
+ * confirm's header and its energy readings, at most the sixteen of the 2.4
+ * GHz band. The confirm type's PAN-descriptor arm is larger than a pool
+ * buffer and is not touched.
  *
- * Everything in the header comes from somewhere else. The sequence number and
- * the destination come from the request record this device has been working
- * through; the channel mask comes from there too, because the notify reports
- * what was asked for rather than what the scan happened to cover. Only the
- * status and the readings come from the scan itself.
+ * Everything else in the header comes from somewhere else. The sequence
+ * number and the destination come from the request record this device has
+ * been working through; the channel mask comes from there too, because the
+ * notify reports what was asked for rather than what the scan happened to
+ * cover.
  *
  * The two transmission counters (the NIB's txTotal and txFail) are copied a
- * byte at a time, low half first.
- *
- * The loop writes one reading too many. The buffer is asked for eleven bytes
- * plus the count, the loop runs from zero to and including the count, and
- * the length that goes out is measured from where the writing stopped -- so
- * a notify carries one byte more than it reserved and says so in its own
- * length field. This is the behaviour of Telink's library, kept as it is.
+ * byte at a time, low half first. The payload is the eleven header bytes
+ * followed by one byte per reading.
  */
 void zdo_nwkUpdateNotifyRespSend(void *arg)
 {
-	zb_mac_mlme_scan_conf_t scan;
+	zb_mac_mlme_scan_conf_t *pScan = arg;
+	u8 energy[sizeof(pScan->resultList.energyDetectList)];
 	zdo_req_t rsp;
 	u8 *pOut;
 	u32 chans;
+	u8  status;
 	u8  cnt;
 	u8  i;
 
-	memcpy(&scan, arg, sizeof(scan));
+	status = pScan->status;
+	cnt    = pScan->resultListSize;
+
+	if (cnt > sizeof(energy)) {
+		cnt = sizeof(energy);
+	}
+
+	memcpy(energy, pScan->resultList.energyDetectList, cnt);
 
 	memset(&rsp, 0, sizeof(rsp));
-
-	cnt = scan.resultListSize;
 
 	pOut = tl_bufInitalloc(arg, cnt + ZDP_NWK_UPDATE_NOTIFY_HDR_LEN);
 
 	rsp.pPayload = pOut;
 
 	*pOut++ = zdo_nur.seqNum;
-	*pOut++ = scan.status;
+	*pOut++ = status;
 	chans = zdo_nur.scanChannels;
 	pOut[0] = chans;
 	pOut[1] = chans >> 8;
@@ -2158,12 +2146,8 @@ void zdo_nwkUpdateNotifyRespSend(void *arg)
 	pOut += 2;
 	*pOut++ = cnt;
 
-	for (i = 0; i <= cnt; i++) {
-		/*
-		 * The inclusive loop can read past energyDetectList[16], so the
-		 * bytes are taken from the complete 216-byte result union.
-		 */
-		*pOut++ = ((const u8 *)&scan.resultList)[i];
+	for (i = 0; i < cnt; i++) {
+		*pOut++ = energy[i];
 	}
 
 	rsp.clusterId = ZDP_MGMT_NWK_UPDATE_NOTIFY;
@@ -2852,9 +2836,11 @@ typedef struct {
  * router in the table is a peer, and a peer is not this device's to evict.
  *
  * The refusal when the device is not in the table, or is in it but not an
- * end device, is NWK_STATUS_UNKNOWN_DEVICE, 0xc8, which is not a ZDP status
- * at all -- the ZDP set stops at 0x8f. It is the network layer's code for the
- * same idea, and it goes into the ZDP response byte unchanged.
+ * end device, is NWK_STATUS_UNKNOWN_DEVICE, 0xc8. The Mgmt_Leave_rsp status
+ * may be SUCCESS, NOT_SUPPORTED, NOT_AUTHORIZED or any status of the
+ * NLME-LEAVE.confirm (Zigbee spec 2.4.4.3.5), and UNKNOWN_DEVICE is what
+ * NLME-LEAVE.confirm reports for a device that is not a removable child
+ * (3.2.2.18), so it is the answer the network layer would have given.
  *
  * The security test overrides both answers. When the application asks for it,
  * a leave request that did not arrive under APS-layer encryption is refused as
@@ -2990,8 +2976,8 @@ typedef struct {
  * and the address is only accepted when there is no trust centre or when the
  * address is zero. On a centralised network the trust centre is the manager,
  * so the only change this device will take from the air is one that clears the
- * manager rather than one that points it somewhere new. This path returns
- * without freeing the indication buffer.
+ * manager rather than one that points it somewhere new. No response is
+ * sent and the indication buffer is freed.
  *
  * A scan request is recorded rather than performed. The channels, the duration
  * and the count go into the working record with the requester's address and
@@ -3002,7 +2988,7 @@ typedef struct {
  * The refusal at the end (ZDO_INVALID_REQUEST in a Mgmt_NWK_Update_rsp) is
  * not sent to a broadcast address. It is reached from three places: an
  * unrecognised duration, a scan count above five, and an out-of-band
- * channel. The buffer is not freed when the source is a broadcast address.
+ * channel. When no refusal is sent the buffer is simply freed.
  */
 void zdo_mgmNwkUpdateIndicate(void *arg)
 {
@@ -3062,6 +3048,8 @@ void zdo_mgmNwkUpdateIndicate(void *arg)
 			g_zbInfo.nwkNib.managerAddr = nwkManagerAddr;
 		}
 
+		zb_buf_free(pInd);
+
 		return;
 	} else if (scanDuration <= ZDP_NWK_UPDATE_SCAN_MAX) {
 		if (scanCount <= ZDP_NWK_UPDATE_SCAN_MAX) {
@@ -3100,6 +3088,8 @@ void zdo_mgmNwkUpdateIndicate(void *arg)
 		zdo_send_req(&rsp);
 
 		zb_buf_free(rsp.pBuf);
+	} else {
+		zb_buf_free(pInd);
 	}
 }
 
@@ -3537,11 +3527,11 @@ u8 zdo_end_device_bind_req(zdo_edBindReq_t *req, zdo_req_t *zzr)
  * node and its children: this device's own addresses, then -- on a
  * coordinator or router -- up to fifteen of its end-device children.
  *
- * The child walk counts each child before comparing the count with the start
- * index, so start indices 0 and 1 both begin with the first child, and it
- * tests the output limit only after a child has been written. The count
- * byte of the extended response is the number of addresses written, not the
- * total number of children.
+ * The child walk numbers the children from zero and starts the list at the
+ * child whose number is the start index, so consecutive start indices give
+ * consecutive pages. It tests the output limit after a child has been
+ * written. The count byte of the extended response is the number of
+ * addresses written, not the total number of children.
  */
 s32 zdo_ieeeAddrReqDelayCb(void *arg)
 {
@@ -3611,13 +3601,13 @@ s32 zdo_ieeeAddrReqDelayCb(void *arg)
 				written = 0;
 				visited = 0;
 				while (entry) {
-					visited++;
 					if (visited >= startIndex) {
 						end[0] = tl_zbshortAddrByIdx(entry->addrmapIdx);
 						end[1] = tl_zbshortAddrByIdx(entry->addrmapIdx) >> 8;
 						end += 2;
 						written++;
 					}
+					visited++;
 					if (written >= limit) break;
 					entry = tl_zbNeighborTabSearchForChildEndDev(entry);
 				}
@@ -3716,13 +3706,13 @@ s32 zdo_nwkAddrReqDelayCb(void *arg)
 				written = 0;
 				visited = 0;
 				while (entry) {
-					visited++;
 					if (visited >= request.start_index) {
 						end[0] = tl_zbshortAddrByIdx(entry->addrmapIdx);
 						end[1] = tl_zbshortAddrByIdx(entry->addrmapIdx) >> 8;
 						end += 2;
 						written++;
 					}
+					visited++;
 					if (written >= limit) break;
 					entry = tl_zbNeighborTabSearchForChildEndDev(entry);
 				}

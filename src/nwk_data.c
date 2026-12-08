@@ -136,6 +136,19 @@
 #define NWK_STATUS_NO_ROUTE_AVAILABLE 0xd1
 #define NWK_STATUS_BROADCAST_TABLE_FULL 0xd2
 
+/*
+ * NWK command identifiers (Zigbee specification 3.4; the SDK's nwk.h) that
+ * sdk_nwk.h does not define.
+ */
+#define NWK_CMD_ROUTE_REQUEST           0x01
+#define NWK_CMD_ROUTE_REPLY             0x02
+#define NWK_CMD_ROUTE_RECORD            0x05
+#define NWK_CMD_REJOIN_REQUEST          0x06
+#define NWK_CMD_LINK_STATUS             0x08
+#define NWK_CMD_NETWORK_REPORT          0x09
+#define NWK_CMD_NETWORK_UPDATE          0x0a
+#define NWK_CMD_ENDDEVTIMEOUT_REQUEST   0x0b
+
 /* Is `a' one of the broadcast addresses, 0xfff8 to 0xffff? */
 #define NWK_IS_BROADCAST(a) (((a) & 0xfff8) == 0xfff8)
 
@@ -143,6 +156,156 @@
 void (*g_nwkDataIndCb)(void *arg);
 
 extern nwk_ctx_t g_zbNwkCtx __attribute__((aligned(4)));	/* this unit sees it 4-aligned */
+
+/*
+ * Parse the NWK command in `payload' (`len' bytes: the command identifier and
+ * its fields, Zigbee specification 3.4) into *pCmd. Returns 0, or 1 when the
+ * payload is shorter than the command's fields, in which case the frame is
+ * malformed and nothing beyond the bytes present has been read.
+ *
+ * Each command's length is checked before its fields are read, including the
+ * variable parts that a count in the payload announces: the destination IEEE
+ * address of a route request, the two IEEE addresses of a route reply, the
+ * relay list of a route record (two bytes per relay), the entries of a link
+ * status (three bytes each) and the PAN ids of a network report (two bytes
+ * each). The handlers then read those lists through the parsed pointers and
+ * counts without going past the frame.
+ *
+ * A route reply (3.4.2) carries the originator's IEEE address after the path
+ * cost when its options say so, and the responder's after that, also when
+ * the options say so: the responder's address is at offset 8 when the
+ * originator's is absent and at offset 16 when it is present.
+ *
+ * An unknown command identifier is not parsed here; the dispatch drops it.
+ */
+static u8 nwkCmdParse(nwkCmd_t *pCmd, const u8 *payload, u8 len)
+{
+	u8 need;
+
+	if (!len) {
+		return 1;
+	}
+
+	pCmd->cmdId = payload[0];
+
+	switch (pCmd->cmdId) {
+	case NWK_CMD_ROUTE_REQUEST:
+		if (len < 6) {
+			return 1;
+		}
+		pCmd->rreq.opts = payload[1];
+		if (pCmd->rreq.bf.dstIeeeAddrPresent && len < 6 + 8) {
+			return 1;
+		}
+		pCmd->rreq.routeReqId = payload[2];
+		pCmd->rreq.dstAddr = payload[3] + (payload[4] << 8);
+		pCmd->rreq.pathCost = payload[5];
+		if (pCmd->rreq.bf.dstIeeeAddrPresent) {
+			memcpy(pCmd->rreq.dstIeeeAddr, payload + 6, 8);
+		}
+		break;
+	case NWK_CMD_ROUTE_REPLY:
+		if (len < 8) {
+			return 1;
+		}
+		pCmd->rrep.opts = payload[1];
+		need = 8;
+		if (pCmd->rrep.bf.originatorIeeeAddrPresent) {
+			need += 8;
+		}
+		if (pCmd->rrep.bf.responderIeeeAddrPresent) {
+			need += 8;
+		}
+		if (len < need) {
+			return 1;
+		}
+		pCmd->rrep.routeReqId = payload[2];
+		pCmd->rrep.originatorAddr = payload[3] + (payload[4] << 8);
+		pCmd->rrep.responderAddr = payload[5] + (payload[6] << 8);
+		pCmd->rrep.pathCost = payload[7];
+		need = 8;
+		if (pCmd->rrep.bf.originatorIeeeAddrPresent) {
+			memcpy(pCmd->rrep.originatorIeeeAddr, payload + need, 8);
+			need += 8;
+		}
+		if (pCmd->rrep.bf.responderIeeeAddrPresent) {
+			memcpy(pCmd->rrep.responderIeeeAddr, payload + need, 8);
+		}
+		break;
+	case NWK_CMD_NETWORK_STATUS:
+		if (len < 4) {
+			return 1;
+		}
+		pCmd->nwkStatus.statusCode = payload[1];
+		pCmd->nwkStatus.dstAddr = payload[2] + (payload[3] << 8);
+		break;
+	case NWK_CMD_LEAVE:
+		if (len < 2) {
+			return 1;
+		}
+		pCmd->leave.options = payload[1];
+		break;
+	case NWK_CMD_ROUTE_RECORD:
+		if (len < 2 || len < 2 + 2 * payload[1]) {
+			return 1;
+		}
+		pCmd->rrec.relayCnt = payload[1];
+		pCmd->rrec.relayList = (u8 *)payload + 2;
+		break;
+	case NWK_CMD_REJOIN_REQUEST:
+		if (len < 2) {
+			return 1;
+		}
+		pCmd->rejoinReq.capability = payload[1];
+		break;
+	case NWK_CMD_REJOIN_RESPONSE:
+		if (len < 4) {
+			return 1;
+		}
+		pCmd->rejoinResp.nwkAddr = payload[1] + (payload[2] << 8);
+		pCmd->rejoinResp.status = payload[3];
+		break;
+	case NWK_CMD_LINK_STATUS:
+		if (len < 2) {
+			return 1;
+		}
+		pCmd->linkStatus.options = payload[1];
+		if (len < 2 + 3 * pCmd->linkStatus.bf.entryCount) {
+			return 1;
+		}
+		pCmd->linkStatus.entries = (nwk_linkStatusEntry_t *)(payload + 2);
+		break;
+	case NWK_CMD_NETWORK_REPORT:
+		if (len < 10) {
+			return 1;
+		}
+		pCmd->nwkReport.options = payload[1];
+		if (len < 10 + 2 * pCmd->nwkReport.bf.reportInfoCnt) {
+			return 1;
+		}
+		memcpy(pCmd->nwkReport.epid, payload + 2, 8);
+		pCmd->nwkReport.panIds = (u8 *)payload + 10;
+		break;
+	case NWK_CMD_NETWORK_UPDATE:
+		if (len < 13) {
+			return 1;
+		}
+		pCmd->nwkUpdate.options = payload[1];
+		memcpy(pCmd->nwkUpdate.epid, payload + 2, 8);
+		pCmd->nwkUpdate.updateId = payload[10];
+		pCmd->nwkUpdate.newPanId = payload[11] + (payload[12] << 8);
+		break;
+	case NWK_CMD_ENDDEVTIMEOUT_REQUEST:
+		if (len < 3) {
+			return 1;
+		}
+		pCmd->endDevTimeoutReq.timeout = payload[1];
+		pCmd->endDevTimeoutReq.configuration = payload[2];
+		break;
+	}
+
+	return 0;
+}
 
 /*
  * Hand an inter-PAN frame to the application layer.
@@ -974,10 +1137,9 @@ report_no_route:
  *   - NWK security is removed (ss_nwkDecryptFrame takes the buffer on
  *     failure), the radius is decremented and the 4-byte MIC dropped from the
  *     length;
- *   - a command frame is parsed into nwkCmd_t. The parser trusts the
- *     command payload lengths, as Telink's does, and a route reply's
- *     responder IEEE address is always read from payload + 16, whether or not
- *     the originator's is present;
+ *   - a command frame is parsed into nwkCmd_t by nwkCmdParse, which checks
+ *     the payload length of each command before reading its fields; a
+ *     command too short for them is dropped as invalid;
  *   - once joined in a secured network, an unsecured data frame, or an
  *     unsecured command other than a rejoin request, is dropped;
  *   - broadcast duplicates: a broadcast already in the transaction table only
@@ -1065,69 +1227,9 @@ void tl_zbMacMcpsDataIndicationHandler(void *arg)
 	payload = ind->msdu + hdrLen;
 	((zb_buf_t *)arg)->hdr.handle = 193;
 
-	if (hdr.frameControl.frameType == 1) {
-		cmd.cmdId = payload[0];
-		switch (cmd.cmdId) {
-		case 1:
-			cmd.rreq.opts = payload[1];
-			cmd.rreq.routeReqId = payload[2];
-			cmd.rreq.dstAddr = payload[3] + (payload[4] << 8);
-			cmd.rreq.pathCost = payload[5];
-			if (cmd.rreq.bf.dstIeeeAddrPresent) {
-				memcpy(cmd.rreq.dstIeeeAddr, payload + 6, 8);
-			}
-			break;
-		case 2:
-			cmd.rrep.opts = payload[1];
-			cmd.rrep.routeReqId = payload[2];
-			cmd.rrep.originatorAddr = payload[3] + (payload[4] << 8);
-			cmd.rrep.responderAddr = payload[5] + (payload[6] << 8);
-			cmd.rrep.pathCost = payload[7];
-			if (cmd.rrep.bf.originatorIeeeAddrPresent) {
-				memcpy(cmd.rrep.originatorIeeeAddr, payload + 8, 8);
-			}
-			/*
-			 * The originator's eight bytes are skipped even when its presence
-			 * bit is clear: the responder is always read from payload + 16.
-			 */
-			if (cmd.rrep.bf.responderIeeeAddrPresent) {
-				memcpy(cmd.rrep.responderIeeeAddr, payload + 16, 8);
-			}
-			break;
-		case 3:
-			cmd.nwkStatus.statusCode = payload[1];
-			cmd.nwkStatus.dstAddr = payload[2] + (payload[3] << 8);
-			break;
-		case 4: cmd.leave.options = payload[1]; break;
-		case 5:
-			cmd.rrec.relayCnt = payload[1];
-			cmd.rrec.relayList = payload + 2;
-			break;
-		case 6: cmd.rejoinReq.capability = payload[1]; break;
-		case 7:
-			cmd.rejoinResp.nwkAddr = payload[1] + (payload[2] << 8);
-			cmd.rejoinResp.status = payload[3];
-			break;
-		case 8:
-			cmd.linkStatus.options = payload[1];
-			cmd.linkStatus.entries = (nwk_linkStatusEntry_t *)(payload + 2);
-			break;
-		case 9:
-			cmd.nwkReport.options = payload[1];
-			memcpy(cmd.nwkReport.epid, payload + 2, 8);
-			cmd.nwkReport.panIds = payload + 10;
-			break;
-		case 10:
-			cmd.nwkUpdate.options = payload[1];
-			memcpy(cmd.nwkUpdate.epid, payload + 2, 8);
-			cmd.nwkUpdate.updateId = payload[10];
-			cmd.nwkUpdate.newPanId = payload[11] + (payload[12] << 8);
-			break;
-		case 11:
-			cmd.endDevTimeoutReq.timeout = payload[1];
-			cmd.endDevTimeoutReq.configuration = payload[2];
-			break;
-		}
+	if (hdr.frameControl.frameType == 1
+	   && nwkCmdParse(&cmd, payload, frameLen - hdrLen)) {
+		goto invalid;
 	}
 	if (g_zbNwkCtx.joined && ss_ib.securityLevel && !hdr.frameControl.security) {
 		if (hdr.frameControl.frameType == 0

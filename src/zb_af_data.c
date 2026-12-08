@@ -286,10 +286,8 @@ void af_aps_data_fragment_entry(void *arg)
  * matches but has no receive callback ends the search, as does a failed
  * copy allocation for a broadcast.
  *
- * The message size is computed in a u8: a payload longer than 255 minus
- * the message header wraps the allocation size, while the payload copy
- * still uses the full 16-bit length. An unfragmented frame fits in one
- * 127-byte PHY frame, so in practice the sum stays below 256.
+ * The message size is computed in a u16, the width of the ASDU length, so
+ * the allocation always covers the header and the whole payload copy.
  */
 void af_aps_data_entry(void *arg)
 {
@@ -297,7 +295,8 @@ void af_aps_data_entry(void *arg)
 	af_endpoint_descriptor_t *endpoints;
 	af_incoming_message_t *message;
 	af_incoming_message_t *copy;
-	u8 count, i, size;
+	u8 count, i;
+	u16 size;
 	u16 profile;
 
 	if (ind->dst_ep == ZDO_EP) {

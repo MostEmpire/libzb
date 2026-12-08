@@ -43,11 +43,6 @@
  * limitations under the License.
  */
 
-/*
- * This unit declares zb_info_save itself (below), so it opts out of the
- * shared prototype in zb_initialize.h. Must precede every #include.
- */
-#define ZB_INFO_SAVE_OWN_DECL
 #include "fw.h"
 #include "zb_storage.h"       /* g_zero_addr, g_invalid_addr */
 #include "sdk_af.h"
@@ -560,12 +555,6 @@ s32 zdo_auth_check_timer_cb(void *arg)
 }
 
 /*
- * Declared here with an argument, unlike its definition. The argument is
- * dead: zb_info_save ignores it.
- */
-void  zb_info_save(u8 unused);
-
-/*
  * The NLME-NWK-STATUS.indication.
  *
  * An address conflict is handed to tl_zbNwkStatusAddrConflictInd without
@@ -956,8 +945,9 @@ void zdo_nlme_leave_indication_cb(void *arg)
  *
  * The channel mask is the caller's, or failing that just the current
  * channel -- the common case and the fastest, as the network has usually not
- * moved. (The configured aps_channel_mask branch is never taken, since the
- * current-channel mask is never zero.)
+ * moved. Both of this library's own callers (the self-leave with rejoin and
+ * the rejoin backoff) ask for the current channel this way; a caller that
+ * wants the configured aps_channel_mask scanned passes it.
  *
  * The extended PAN id names the network being rejoined, and the APS one
  * (aps_use_ext_panid) wins over the NIB's when both are set; it is also
@@ -990,11 +980,7 @@ u8 zdo_nwk_rejoin_req(rejoinNwk_method_t method, u32 chm)
 		chm = 1u << g_zbInfo.macPib.phyChannelCur;
 	}
 
-	if (chm) {
-		pReq->scanChannels = chm;
-	} else {
-		pReq->scanChannels = aps_ib.aps_channel_mask;
-	}
+	pReq->scanChannels = chm;
 
 	if (!memcmp(g_zbInfo.nwkNib.extPANId, g_zero_addr, 8)) {
 		if (!memcmp(aps_ib.aps_use_ext_panid, g_zero_addr, 8)) {
@@ -1321,87 +1307,71 @@ SATURATED:
  * with the protocol version, beacon and superframe orders and the join and
  * capacity flags; the discovery status is at +128.
  *
- * The descriptors are walked from the last one down. A candidate is skipped
- * if this device is set to join one particular extended PAN id
+ * The descriptors are walked from the last one down, each once. A candidate
+ * is skipped if this device is set to join one particular extended PAN id
  * (aps_use_ext_panid non-zero; zero means "any network") and the candidate is
  * not it, if its stack profile is not ours, or if no buffer can be had for
  * the request. The first that survives is joined: the radio moves to its
- * channel, the count in the confirm is lowered by one (so a failed join comes
- * back with one fewer to try and the search resumes rather than restarting),
- * and an NLME-JOIN.request goes down to the network layer. Only one join is
- * issued per call.
+ * channel, the count in the confirm is lowered to that candidate's index (so
+ * a failed join comes back with only the candidates not yet examined and the
+ * search resumes rather than restarting), and an NLME-JOIN.request naming the
+ * candidate's extended PAN id goes down to the network layer, which picks a
+ * parent of that network. Only one join is issued per call. A count larger
+ * than the descriptor array is taken as the array's size.
  *
- * The join request carries aps_use_ext_panid, not the candidate's extended
- * PAN id.
- *
- * The walk does not visit each descriptor once: the loop step takes
- * pCand = &desc[i] before it decrements i. The first pass sees the last
- * descriptor, the second sees the same one again, and each later pass the one
- * after the index it has just left. With two or more candidates the last is
- * examined twice and desc[0] never; with exactly one, desc[0] is seen once.
- * The pass count is still nwkCount. A count of 129..255 makes the signed
- * index negative and returns without touching the array (a valid discovery
- * confirm holds at most eight candidates).
- *
- * When there were no candidates, or every pass was made without a join, the
- * buffer is reused as a start-device confirm with status NO_NETWORKS and
- * posted to zdo_startup_complete.
+ * When there were no candidates, or none of them could be joined, the buffer
+ * is reused as a start-device confirm with status NO_NETWORKS and posted to
+ * zdo_startup_complete.
  */
 void zdo_nwk_candidateAssociateJoinStart(void *arg)
 {
 	nlme_nwkDisc_cnf_t *pDisc = arg;
 	nwk_descriptor_t *pCand;
 	nlme_join_req_t   req;
-	u8  tried;
-	s8  i;
+	void *pReq;
+	u8  i;
 
-	if (unlikely(pDisc->nwkCount != 0)) {
-		i = (s8)(pDisc->nwkCount - 1);
-		if (i < 0) {
-			return;
-		}
+	i = pDisc->nwkCount;
+
+	if (i > sizeof(pDisc->nwkDescriptor) / sizeof(pDisc->nwkDescriptor[0])) {
+		i = sizeof(pDisc->nwkDescriptor) / sizeof(pDisc->nwkDescriptor[0]);
+	}
+
+	while (i) {
+		i--;
+
 		pCand = &pDisc->nwkDescriptor[i];
-		for (tried = 0; i >= 0;
-		     pCand = &pDisc->nwkDescriptor[i], i--, tried = (u8)(tried + 1)) {
 
-			if (memcmp(aps_ib.aps_use_ext_panid, g_zero_addr, 8)
-			    && memcmp(pCand->extPANId,
-			              aps_ib.aps_use_ext_panid, 8)) {
-				continue;
-			}
-
-			memset(&req, 0, sizeof(nlme_join_req_t));
-
-			memcpy(req.extPANId, aps_ib.aps_use_ext_panid, 8);
-
-			if (pCand->stackProfile != g_zbInfo.nwkNib.stackProfile) {
-				continue;
-			}
-
-			{
-				void *pReq = zb_buf_allocate();
-
-				if (!pReq) {
-					continue;
-				}
-
-				req.capabilityInfo = af_nodeMacCapabilityGet();
-
-				tl_zbMacChannelSet(pCand->logicalChannel);
-
-				memcpy(pReq, &req, sizeof(nlme_join_req_t));
-
-				pDisc->nwkCount--;
-
-				tl_zbPrimitivePost(TL_Q_HIGH2NWK, NWK_NLME_JOIN_REQ, pReq);
-
-				return;
-			}
+		if (memcmp(aps_ib.aps_use_ext_panid, g_zero_addr, 8)
+		    && memcmp(pCand->extPANId, aps_ib.aps_use_ext_panid, 8)) {
+			continue;
 		}
 
-		if (pDisc->nwkCount != tried) {
-			return;
+		if (pCand->stackProfile != g_zbInfo.nwkNib.stackProfile) {
+			continue;
 		}
+
+		pReq = zb_buf_allocate();
+
+		if (!pReq) {
+			continue;
+		}
+
+		memset(&req, 0, sizeof(nlme_join_req_t));
+
+		memcpy(req.extPANId, pCand->extPANId, 8);
+
+		req.capabilityInfo = af_nodeMacCapabilityGet();
+
+		tl_zbMacChannelSet(pCand->logicalChannel);
+
+		memcpy(pReq, &req, sizeof(nlme_join_req_t));
+
+		pDisc->nwkCount = i;
+
+		tl_zbPrimitivePost(TL_Q_HIGH2NWK, NWK_NLME_JOIN_REQ, pReq);
+
+		return;
 	}
 
 	((zdo_startDevCnf_t *)pDisc)->status = NWK_STATUS_NO_NETWORKS;

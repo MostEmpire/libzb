@@ -940,9 +940,12 @@ typedef struct {
  * route being asked for leads back here, and a device that is not collecting
  * has no use for one.
  *
- * The destination is a broadcast address. A broadcast has no route to
- * discover; it reaches everybody by flooding. (The network status code given
- * with this refusal is MANY_TO_ONE_ROUTE_FAILURE.)
+ * The mode is unicast and the destination is a broadcast address. A
+ * broadcast has no route to discover; it reaches everybody by flooding, and
+ * the request is refused with INVALID_REQUEST (Zigbee specification
+ * 3.2.2.33.3). The network status code is zero: it only has a meaning with
+ * a ROUTE_ERROR status. A multicast destination is a group id, which may lie
+ * anywhere in 0x0000-0xffff, so the test applies to unicasts only.
  *
  * The destination is already reachable without a route -- it is this device's
  * own address for a unicast, or a group this device belongs to for a multicast.
@@ -973,11 +976,11 @@ void tl_zbNwkNlmeRouteDiscRequestHandler(void *arg)
 			status = NWK_STATUS_INVALID_REQUEST;
 			nwkStatusCode = NWK_COMMAND_STATUS_NO_ROUTING_CAPACITY;
 		}
-	} else if (unlikely((req.dstAddr & NWK_BROADCAST_MASK) == NWK_BROADCAST_MASK)) {
-		status = NWK_STATUS_INVALID_REQUEST;
-		nwkStatusCode = NWK_COMMAND_STATUS_MANY_TO_ONE_ROUTE_FAILURE;
 	} else if (req.dstAddrMode == NWK_ADDR_MODE_UNICAST) {
-		if (req.dstAddr == g_zbInfo.nwkNib.nwkAddr) {
+		if (unlikely((req.dstAddr & NWK_BROADCAST_MASK) == NWK_BROADCAST_MASK)) {
+			status = NWK_STATUS_INVALID_REQUEST;
+			nwkStatusCode = 0;
+		} else if (req.dstAddr == g_zbInfo.nwkNib.nwkAddr) {
 			status = NWK_STATUS_SUCCESS;
 			nwkStatusCode = 0;
 		} else {

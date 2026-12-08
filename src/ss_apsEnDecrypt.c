@@ -56,6 +56,7 @@
 #include "zb_storage.h"
 #include "sdk_ss.h"
 #include "aps_cmd.h"            /* APS_CMD_TRANSPORT_KEY */
+#include "aps_frame_ctrl.h"     /* APS_FC_SECURITY */
 #include "ss_info_base.h"
 #include "nwk_ctx.h"
 #include "ss_dev_pair.h"
@@ -87,14 +88,6 @@
 #define SS_SEC_CTRL_LEVEL_MASK          0x07
 
 /*
- * Bit 5 of the first byte of the APS frame, which ss_apsSecureFrame sets on
- * every frame it secures. That byte is the APS frame control, where bit 5 is
- * the security sub-field (spec 2.2.5.1.1); in the auxiliary header's security
- * control byte the same bit is the extended nonce, hence the name.
- */
-#define SS_SEC_CTRL_EXT_NONCE           0x20
-
-/*
  * The one-byte input the keyed hash is applied to (spec 4.5.3). Zero derives
  * the key-transport key and two the key-load key, which is what the two key
  * identifiers above mean on the wire.
@@ -111,6 +104,12 @@
 
 /* The CCM* nonce: source address, frame counter, security control. */
 #define SS_NONCE_LEN                    13
+
+/* The MIC of security level 5, at the end of every secured frame. */
+#define SS_MIC_LEN                      4
+
+/* The extended nonce: the sender's IEEE address, after the frame counter. */
+#define SS_EXT_NONCE_LEN                8
 
 /*
  * The NWK status reported up when a frame cannot be secured: the frame never
@@ -212,7 +211,8 @@ extern nwk_ctx_t g_zbNwkCtx __attribute__((aligned(4)));
  *   * a data key is the link key for this destination, used as it stands;
  *   * a key-transport or key-load key is that same link key put through the
  *     keyed hash, the one-byte input being the only difference between the
- *     two. Should the hash fail, the link key is used unhashed.
+ *     two. Should the hash fail, the frame fails: securing it with the
+ *     unhashed link key would use a key the receiver does not expect.
  *
  * The link key is the destination's pairwise key when there is one. Without
  * one, a distributed-security network falls back to its distributed link key
@@ -227,13 +227,13 @@ extern nwk_ctx_t g_zbNwkCtx __attribute__((aligned(4)));
  * the same nonce, and the receiver restores the level before authenticating
  * (spec 4.4.1.1).
  *
- * Failure is not silent: when no acceptable key exists, or the encryption
- * itself fails, the transmit buffer is rewritten from the front as an NLME
- * network-status indication (status 0xad, the destination's short address)
- * and posted to zdo_nlme_status_indication, so the layer that asked to send
- * learns the frame never went out. Reading the destination before writing
- * either field is what makes that safe -- the two overlays share the same
- * bytes.
+ * Failure is not silent: when no acceptable key exists, the key cannot be
+ * hashed, or the encryption itself fails, the transmit buffer is rewritten
+ * from the front as an NLME network-status indication (status 0xad, the
+ * destination's short address) and posted to zdo_nlme_status_indication,
+ * so the layer that asked to send learns the frame never went out. Reading
+ * the destination before writing either field is what makes that safe --
+ * the two overlays share the same bytes.
  */
 u8 ss_apsSecureFrame(void *arg, u8 hdrLen, u8 auxOffset, u8 *pDstExtAddr)
 {
@@ -258,8 +258,8 @@ u8 ss_apsSecureFrame(void *arg, u8 hdrLen, u8 auxOffset, u8 *pDstExtAddr)
 	pFrame = pTx->nsdu;
 
 	/* Set the APS frame control security sub-field. */
-	pFrame[0] &= ~SS_SEC_CTRL_EXT_NONCE;
-	pFrame[0] |= SS_SEC_CTRL_EXT_NONCE;
+	pFrame[0] &= ~APS_FC_SECURITY;
+	pFrame[0] |= APS_FC_SECURITY;
 
 	pAuxOnAir = pFrame + auxOffset;
 
@@ -305,9 +305,11 @@ u8 ss_apsSecureFrame(void *arg, u8 hdrLen, u8 auxOffset, u8 *pDstExtAddr)
 				hashInput = SS_KEY_HASH_INPUT_LOAD;
 			}
 
-			if (ss_keyHash(&hashInput, pKey, hashedKey) == 0) {
-				pKey = hashedKey;
+			if (ss_keyHash(&hashInput, pKey, hashedKey) != 0) {
+				goto secureFailed;
 			}
+
+			pKey = hashedKey;
 		}
 	}
 
@@ -364,6 +366,9 @@ secureFailed:
  *
  * In order:
  *
+ *   * A frame too short to hold its auxiliary header (with the extended
+ *     nonce when the control byte announces one) and the 4-byte MIC is
+ *     refused before any of it is read.
  *   * An exhausted frame counter (0xffffffff), or a frame claiming the
  *     network key, is refused.
  *   * The sender's IEEE address is looked up from its short address; when it
@@ -380,14 +385,17 @@ secureFailed:
  *     link key instead. A pairwise key, if found, overrides both.
  *   * The implicit security level 5 is restored in the on-air header, which
  *     is authenticated with it.
+ *   * With a unique pair, the stored incoming counter is the next value
+ *     expected: a frame counter below it fails (apsFCFailure), so a repeated
+ *     counter is refused as a replay.
  *   * A factory-new device receiving a key-transport-key frame keeps a copy
  *     of the ciphertext, so that it can retry with other well-known keys.
- *   * With a unique pair, the stored incoming counter is the next value
- *     expected: a frame counter below it fails (apsFCFailure). It is
- *     advanced to the received counter plus one before the frame is
- *     authenticated, so a frame that then fails still advances it.
  *   * Key-transport and key-load frames are decrypted with the key hashed
- *     from the link key, data frames with the link key itself.
+ *     from the link key, data frames with the link key itself. A hash that
+ *     cannot be computed counts as a failed authentication.
+ *   * Only once the frame has authenticated is the pair's incoming counter
+ *     advanced to the received counter plus one (spec 4.4.1.2), so a forged
+ *     frame cannot move it on.
  *
  * Factory-new fallback: when a key-transport-key frame fails to authenticate,
  * it is decrypted again from the backup with other preconfigured keys. A
@@ -397,9 +405,6 @@ secureFailed:
  * as the distributed link key, or as the trust-centre link key, with
  * tcLinkKeyType and preConfiguredKeyType recording whether it was the default
  * (global) key.
- *
- * The frame-counter failure returns without freeing the ciphertext backup
- * when one was allocated.
  */
 u8 ss_apsDecryptFrame(void *arg)
 {
@@ -412,10 +417,19 @@ u8 ss_apsDecryptFrame(void *arg)
 	u8 *message, *key, *saved = 0;
 	u8 distributed = 0, messageLength, result, hashInput;
 	u16 index;
+	s32 available = frame->network.nsduLen - frame->header.hdrLen;
 
+	/* Room for the fixed auxiliary header and the MIC, at least. */
+	if (available < SS_AUX_HDR_LEN_SHORT + SS_MIC_LEN) {
+		return 1;
+	}
 	memcpy(&auxiliary, auxOnAir, SS_AUX_HDR_LEN_SHORT);
 	/* extNonce is tested on the on-air control byte, read once here. */
 	ss_secCtrl_t control = ((ss_apsAuxHdr_t *)auxOnAir)->secCtrl;
+	if (control.extNonce
+	    && available < SS_AUX_HDR_LEN_SHORT + SS_EXT_NONCE_LEN + SS_MIC_LEN) {
+		return 1;
+	}
 	/* An exhausted counter, or a frame claiming the network key, is refused. */
 	if (auxiliary.frameCounter == 0xffffffff
 	    || auxiliary.secCtrl.keyId == SS_SECUR_NWK_KEY) {
@@ -427,8 +441,8 @@ u8 ss_apsDecryptFrame(void *arg)
 	}
 	message = auxOnAir + SS_AUX_HDR_LEN_SHORT;
 	if (control.extNonce) {
-		memcpy(nonce.srcAddr, message, 8);
-		message += 8;
+		memcpy(nonce.srcAddr, message, SS_EXT_NONCE_LEN);
+		message += SS_EXT_NONCE_LEN;
 	}
 	pair = (ss_dev_pair_set_t *)ss_ib.keyPairSetNew;
 	if (!pair->used || memcmp(pair->device_address, nonce.srcAddr, 8)) {
@@ -458,37 +472,39 @@ u8 ss_apsDecryptFrame(void *arg)
 	 * is authenticated with it).
 	 */
 	((ss_apsAuxHdr_t *)auxOnAir)->secCtrl.secLevel = SS_SEC_LEVEL_ENC_MIC32;
+	if (pair && !pair->apsLinkKeyType
+	    && pair->incomingFrameCounter > auxiliary.frameCounter) {
+		g_sysDiags.apsFCFailure++;
+		return 1;
+	}
 	if (zb_isDeviceFactoryNew() && auxiliary.secCtrl.keyId == SS_SECUR_KEY_TRANSPORT_KEY) {
 		saved = ev_buf_allocate(messageLength);
 		if (saved) {
 			memcpy(saved, message, messageLength);
 		}
 	}
-	if (pair && !pair->apsLinkKeyType) {
-		if (pair->incomingFrameCounter > auxiliary.frameCounter) {
-			/*
-			 * Returns without freeing the commissioning backup, if one
-			 * was allocated above.
-			 */
-			g_sysDiags.apsFCFailure++;
-			return 1;
-		}
-		pair->incomingFrameCounter = auxiliary.frameCounter + 1;
-	}
-	/* Key-transport and key-load frames use a key hashed from the link key. */
-	hashInput = SS_KEY_HASH_TRANSPORT;
-	if (auxiliary.secCtrl.keyId != SS_SECUR_DATA_KEY) {
-		if (auxiliary.secCtrl.keyId == SS_SECUR_KEY_LOAD_KEY) {
-			hashInput = SS_KEY_HASH_LOAD;
-		}
-		ss_keyHash(&hashInput, key, hashedKey);
-	}
 	nonce.frameCounter = auxiliary.frameCounter;
 	auxiliary.secCtrl.secLevel = SS_SEC_LEVEL_ENC_MIC32;
 	nonce.secCtrl = *(u8 *)&auxiliary.secCtrl;
-	result = ss_ccmDecryption(auxiliary.secCtrl.keyId != SS_SECUR_DATA_KEY ? hashedKey : key,
-	                          (u8 *)&nonce, (u8)(message - frame->network.nsdu),
-	                          auxOnAir - frame->header.hdrLen, messageLength, message);
+	/* Key-transport and key-load frames use a key hashed from the link key. */
+	result = 1;
+	if (auxiliary.secCtrl.keyId == SS_SECUR_DATA_KEY) {
+		result = ss_ccmDecryption(key, (u8 *)&nonce,
+		                          (u8)(message - frame->network.nsdu),
+		                          auxOnAir - frame->header.hdrLen,
+		                          messageLength, message);
+	} else {
+		hashInput = SS_KEY_HASH_TRANSPORT;
+		if (auxiliary.secCtrl.keyId == SS_SECUR_KEY_LOAD_KEY) {
+			hashInput = SS_KEY_HASH_LOAD;
+		}
+		if (ss_keyHash(&hashInput, key, hashedKey) == 0) {
+			result = ss_ccmDecryption(hashedKey, (u8 *)&nonce,
+			                          (u8)(message - frame->network.nsdu),
+			                          auxOnAir - frame->header.hdrLen,
+			                          messageLength, message);
+		}
+	}
 	if (zb_isDeviceFactoryNew() && auxiliary.secCtrl.keyId == SS_SECUR_KEY_TRANSPORT_KEY) {
 		if (result && saved) {
 			u8 attempt = 2;
@@ -507,12 +523,14 @@ u8 ss_apsDecryptFrame(void *arg)
 					attempt = 0;
 				}
 				hashInput = SS_KEY_HASH_TRANSPORT;
-				ss_keyHash(&hashInput, key, hashedKey);
 				memcpy(message, saved, messageLength);
-				result = ss_ccmDecryption(hashedKey, (u8 *)&nonce,
-				                          (u8)(message - frame->network.nsdu),
-				                          auxOnAir - frame->header.hdrLen,
-				                          messageLength, message);
+				result = 1;
+				if (ss_keyHash(&hashInput, key, hashedKey) == 0) {
+					result = ss_ccmDecryption(hashedKey, (u8 *)&nonce,
+					                          (u8)(message - frame->network.nsdu),
+					                          auxOnAir - frame->header.hdrLen,
+					                          messageLength, message);
+				}
 				if (!result || attempt != 2) {
 					break;
 				}
@@ -541,7 +559,10 @@ u8 ss_apsDecryptFrame(void *arg)
 		g_sysDiags.apsDecryptFailures++;
 		return result;
 	}
-	frame->network.nsduLen = frame->network.nsduLen - 4 - (message - auxOnAir);
+	if (pair && !pair->apsLinkKeyType) {
+		pair->incomingFrameCounter = auxiliary.frameCounter + 1;
+	}
+	frame->network.nsduLen = frame->network.nsduLen - SS_MIC_LEN - (message - auxOnAir);
 	frame->network.nsdu += message - auxOnAir;
 	return 0;
 }

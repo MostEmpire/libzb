@@ -185,17 +185,19 @@ u8 ss_nwkSecureFrame(void *arg, u8 hdrLen)
  *   * When the sender's short address maps to a known IEEE address that
  *     differs from the auxiliary header's source, the frame is dropped.
  *   * A known neighbour has its LQI averaged with this frame's, even if the
- *     frame later fails. Under the active key, a frame counter below the
- *     neighbour's stored one, or a stored counter of 0xffffffff (exhausted),
- *     is reported as NWK status "bad frame counter". A counter equal to the
- *     stored one passes.
+ *     frame later fails. The neighbour's stored incoming counter is the
+ *     next value expected, one past the last accepted frame's (spec
+ *     4.3.1.2). A counter of 0xffffffff (exhausted: one past it cannot be
+ *     stored) and, under the active key, a counter below the stored one are
+ *     reported as NWK status "bad frame counter", so a repeated counter is
+ *     refused as a replay.
  *   * An unknown key sequence number, or one numerically below the active
  *     one, is reported as "bad key sequence number".
  *   * CCM* authentication and decryption; a failure is dropped.
  *   * Only after authentication: the neighbour's age is reset, its counter
- *     updated, and an unauthenticated child is promoted -- to sibling if it
- *     is a router, to child (and stored in the child table) if an end
- *     device.
+ *     set to the received one plus one, and an unauthenticated child is
+ *     promoted -- to sibling if it is a router, to child (and stored in the
+ *     child table) if an end device.
  *   * A frame under a newer key switches to that key, unless a key switch
  *     is waiting for a rejoin.
  *   * Address-conflict detection runs on the sender; a detected conflict
@@ -242,15 +244,14 @@ u8 ss_nwkDecryptFrame(void *arg, u8 hdrLen, u8 frameLen, u8 *frame,
 	neighbor = nwk_neTblGetByShortAddr(sender);
 	if (neighbor) {
 		neighbor->lqi = (neighbor->lqi + lqi) >> 1;
-		if (aux.keySeqNum == ss_ib.activeKeySeqNum) {
-			if (neighbor->incomingFrameCnt > aux.frameCounter
-			    || neighbor->incomingFrameCnt == 0xffffffff) {
-				g_sysDiags.nwkFCFailure++;
-				status->status = NWK_COMMAND_STATUS_BAD_FRAME_COUNTER;
-				status->nwkAddr = sender;
-				tl_zbTaskPost(zdo_nlme_status_indication, ind);
-				return SS_STATUS_FAIL;
-			}
+		if (aux.frameCounter == 0xffffffff
+		    || (aux.keySeqNum == ss_ib.activeKeySeqNum
+		        && neighbor->incomingFrameCnt > aux.frameCounter)) {
+			g_sysDiags.nwkFCFailure++;
+			status->status = NWK_COMMAND_STATUS_BAD_FRAME_COUNTER;
+			status->nwkAddr = sender;
+			tl_zbTaskPost(zdo_nlme_status_indication, ind);
+			return SS_STATUS_FAIL;
 		}
 	}
 	key = ss_zdoGetNwkKeyBySeqNum(aux.keySeqNum);
@@ -271,7 +272,7 @@ u8 ss_nwkDecryptFrame(void *arg, u8 hdrLen, u8 frameLen, u8 *frame,
 	}
 	if (neighbor) {
 		neighbor->age = 0;
-		neighbor->incomingFrameCnt = aux.frameCounter;
+		neighbor->incomingFrameCnt = aux.frameCounter + 1;
 		if (neighbor->relationship == NWK_RELATIONSHIP_UNAUTH_CHILD) {
 			if (neighbor->deviceType == NWK_DEVICE_TYPE_ROUTER) {
 				neighbor->relationship = NWK_RELATIONSHIP_SIBLING;

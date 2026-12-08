@@ -80,6 +80,7 @@ extern nwk_ctx_t g_zbNwkCtx __attribute__((aligned(4)));
 
 #include "nwk_neighbor.h"
 #include "aps_cmd.h"
+#include "aps_frame_ctrl.h"     /* APS_FC_ACK_REQUEST */
 #include "zb_buffer_model.h"
 #include "sdk_bdb.h"
 #include "ss_info_base.h"
@@ -104,12 +105,6 @@ extern nwk_ctx_t g_zbNwkCtx __attribute__((aligned(4)));
  * its own confirms -- 0x41 for the tunnel, 73 for the device announce.
  */
 #define APS_TX_HANDLE_TUNNEL        0x41
-
-/*
- * Bit 6 of the tunnelled command's own first byte, its APS frame control:
- * the acknowledgement-request sub-field.
- */
-#define APS_TUNNEL_INNER_SECURITY   0x40
 
 /* The attribute a key-pair record takes once its key is verified. */
 #define SS_KEY_ATTR_VERIFIED        2
@@ -233,9 +228,10 @@ void  apsTxEventPost(void *pEntry, u8 event, u8 status);
  * fields land on top of them. The inner command is posted to the APS transmit
  * queue under handle 0x41 without further APS security.
  *
- * The inner command's 0x40 bit is passed as apsTxDataPost's
- * acknowledgement argument. That callee keeps only bit zero, so either input
- * leaves acknowledgement disabled.
+ * The inner command's own acknowledgement-request sub-field (bit 6 of its
+ * APS frame control) is passed to apsTxDataPost as 0 or 1 -- the callee
+ * keeps one bit -- so an inner command that asks for an acknowledgement is
+ * held in the transmit cache and retried until the child acknowledges it.
  */
 void ss_apsTunnelCmdHandle(void *arg)
 {
@@ -248,6 +244,7 @@ void ss_apsTunnelCmdHandle(void *arg)
 	u8 *pAsdu = pInd->asdu;
 	u8 *pInner;
 	u8  innerLen;
+	u8  ackRequired;
 	u16 dstAddr;
 
 	memcpy(dstExtAddr, pAsdu + 1, 8);
@@ -284,8 +281,9 @@ void ss_apsTunnelCmdHandle(void *arg)
 	req.dstAddrMode = APS_SHORT_DSTADDR_WITHEP;
 	req.dstAddr.shortAddr = dstAddr;
 
-	pTxEntry = apsTxDataPost(pAsdu[APS_TUNNEL_HDR_LEN] & APS_TUNNEL_INNER_SECURITY,
-	                         0, 0, pInd, &req);
+	ackRequired = (pAsdu[APS_TUNNEL_HDR_LEN] & APS_FC_ACK_REQUEST) ? 1 : 0;
+
+	pTxEntry = apsTxDataPost(ackRequired, 0, 0, pInd, &req);
 
 	if (pTxEntry) {
 		apsTxEventPost(pTxEntry, APS_TX_EVT_SEND, 0);
@@ -1128,16 +1126,17 @@ nv_sts_t ss_devKeyPairDelete(u8 *pExtAddr)
  * A verified key is the only one that ends the search, because nothing found
  * later could be better. The global-key record is remembered without
  * comparing addresses, which is the point of a global key: it is not tied to
- * a device. Only the first global record is kept, and once one is held,
+ * a device. Only the first global record is kept, and once a record is held,
  * later records are only looked at if they hold a unique key. An unverified
- * match does replace a remembered global key.
+ * match does replace a remembered global key, and is not replaced by one.
  *
  * pRec doubles as the scan buffer, which is why the winner is copied out of
  * `best' at the end rather than tracked by pointer. When nothing was found,
- * `best' is copied all the same, uninitialised.
+ * pRec is cleared, so the caller never sees a half-scanned record.
  *
- * A read that reports NV_ITEM_NOT_FOUND is skipped; any other failed read
- * goes on to be examined, with whatever the buffer holds.
+ * Only records that read back cleanly are examined: a slot whose read fails
+ * for any reason (absent, or a record that was being written when power
+ * went) is skipped.
  */
 nv_sts_t ss_devKeyPairFind(u8 *pExtAddr, ss_dev_pair_set_t *pRec)
 {
@@ -1156,7 +1155,7 @@ nv_sts_t ss_devKeyPairFind(u8 *pExtAddr, ss_dev_pair_set_t *pRec)
 
 	for (i = 0; i <= info.opIndex; i++) {
 		if (nv_itemReadAt(NV_MODULE_KEYPAIR, NV_ITEM_SS_KEY_PAIR, &info,
-		                  i, sizeof(*pRec), pRec) == NV_ITEM_NOT_FOUND) {
+		                  i, sizeof(*pRec), pRec) != NV_SUCC) {
 			continue;
 		}
 
@@ -1181,6 +1180,7 @@ nv_sts_t ss_devKeyPairFind(u8 *pExtAddr, ss_dev_pair_set_t *pRec)
 			}
 
 			best = *pRec;
+			pBest = (u8 *)pRec;
 			found = NV_SUCC;
 		}
 
@@ -1197,7 +1197,11 @@ nv_sts_t ss_devKeyPairFind(u8 *pExtAddr, ss_dev_pair_set_t *pRec)
 		return sts;
 	}
 
-	*pRec = best;
+	if (found == NV_SUCC) {
+		*pRec = best;
+	} else {
+		memset(pRec, 0, sizeof(*pRec));
+	}
 
 	return found;
 }
@@ -1222,9 +1226,9 @@ typedef struct {
  * single byte 3 (spec 4.5.3), which the trust centre computes from its own
  * copy and compares. The hash is taken over keyPairSetNew -- the key that has
  * just been established and not yet confirmed -- and if that record is not in
- * use there is nothing to verify, so the request is dropped as well. The
- * command goes out with NWK security only, to the trust centre's extended
- * address.
+ * use there is nothing to verify, so the request is dropped as well, as it
+ * is when the hash cannot be computed. The command goes out with NWK
+ * security only, to the trust centre's extended address.
  */
 void ss_apsmeVerifyKeyReq(void *pReq)
 {
@@ -1275,7 +1279,12 @@ void ss_apsmeVerifyKeyReq(void *pReq)
 
 	hashInput = SS_KEY_HASH_INPUT_VERIFY;
 
-	ss_keyHash(&hashInput, ((ss_dev_pair_set_t *)ss_ib.keyPairSetNew)->linkKey, hash);
+	if (ss_keyHash(&hashInput, ((ss_dev_pair_set_t *)ss_ib.keyPairSetNew)->linkKey,
+	               hash) != 0) {
+		zb_buf_free(pReq);
+
+		return;
+	}
 
 	memcpy(pCmd + 10, hash, sizeof(hash));
 

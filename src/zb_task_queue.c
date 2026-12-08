@@ -103,8 +103,7 @@ void *T_DBG_taskQPush_data;
 
 /*
  * Return how many tasks are in the user queue: the difference of the two
- * byte-wide indices, truncated modulo 256. (The fullness test in
- * tl_zbTaskQPush does not truncate; see there.)
+ * byte-wide indices, truncated modulo 256.
  */
 u8 tl_zbUserTaskQNum(void)
 {
@@ -218,11 +217,9 @@ u8 tl_zbTaskPost(tl_zb_callback_t tlCb, void *data)
  * why the id has to be written into the buffer before the push: it is the
  * only thing that tells the far side what arrived.
  *
- * A null buffer raises an exception and then goes on to write through it,
- * as Telink's code does: the store lands at absolute address 192, which on
- * this part is inside the flash-mapped region and discards the write, so
- * the call proceeds to push a task with a null argument rather than
- * faulting.
+ * A null buffer raises an exception and is refused (ZB_RET_OVERFLOW): there
+ * is no buffer to carry the primitive's id, and a task with a null argument
+ * would only fail in the receiving layer.
  *
  * On a failed push only two primitives are freed here, the MAC-to-network
  * data indication and beacon notification, which arrive holding a buffer
@@ -241,6 +238,8 @@ u8 tl_zbPrimitivePost(u8 layerQ, u8 primitive, void *arg)
 
 	if (pBuf == 0) {
 		sys_exceptionPost(214, SYS_EXCEPTTION_ZB_BUFFER_OVERFLOWN);
+
+		return ZB_RET_OVERFLOW;
 	}
 
 	pBuf->hdr.id = primitive;
@@ -345,17 +344,10 @@ tl_zb_task_t *tl_zbTaskQPop(u8 which, tl_zb_task_t *pTask)
  * g_zbTaskQ, hence the subscript `which - 1'. Because the ring depth divides
  * 256, `writeIdx & (depth - 1)' selects the slot correctly across the wrap.
  *
- * The fullness test is
- *
- *     if (writeIdx - readIdx > depth - 1) return overflow;
- *
- * Both indices promote to int, so this is a signed, unmasked difference,
- * and it does not implement modular fullness once the write index has
- * wrapped. For example user indices write=0/read=224 describe 32 queued
- * entries modulo 256, but -224 is not greater than 31 and another push is
- * accepted, overwriting the oldest task. The stack queues behave the same
- * way at write=0/read=240. This is Telink's behaviour; casting the
- * difference to u8 would change it.
+ * The queue is full when it holds `depth' tasks. The count is the
+ * difference of the two indices truncated to eight bits, as in
+ * tl_zbUserTaskQNum, so it stays right after the write index has wrapped
+ * past 255 (write=0/read=224 is 32 tasks, a full user queue).
  *
  * The whole thing runs with interrupts off: the index pair is read,
  * compared and advanced, and an interrupt posting to the same queue
@@ -379,7 +371,7 @@ RAM_CODE(tl_zbTaskQPush) u8 tl_zbTaskQPush(u8 which, tl_zb_task_t *pTask)
 	saved = drv_disable_irq();
 
 	if (which == TL_Q_EV_TASK) {
-		if (taskQ_user.writeIdx - taskQ_user.readIdx > TASKQ_USER_ENTRIES - 1) {
+		if ((u8)(taskQ_user.writeIdx - taskQ_user.readIdx) >= TASKQ_USER_ENTRIES) {
 			drv_restore_irq(saved);
 
 			return ZB_RET_OVERFLOW;
@@ -392,7 +384,7 @@ RAM_CODE(tl_zbTaskQPush) u8 tl_zbTaskQPush(u8 which, tl_zb_task_t *pTask)
 	} else {
 		tl_zbtaskq_stack_t *pQ = &g_zbTaskQ[which - 1];
 
-		if (pQ->writeIdx - pQ->readIdx > TASKQ_ZB_ENTRIES - 1) {
+		if ((u8)(pQ->writeIdx - pQ->readIdx) >= TASKQ_ZB_ENTRIES) {
 			drv_restore_irq(saved);
 
 			return ZB_RET_OVERFLOW;

@@ -543,8 +543,11 @@ u8 aps_search_dst_from_bind_tbl(aps_data_req_t *pReq, bind_dst_list_tbl *pBindLi
  * repair's, because that is the part a caller can act on: aps_me_init
  * clears the table when it fails.
  *
- * The record count query passes the record's length (sizeof(rec)) with the
- * three-byte itemIfno_t as its buffer, as Telink's code does.
+ * The record count query (ITEM_FIELD_IDLE, not single) only fills the
+ * three-byte itemIfno_t with the operating sector and index: the SDK's
+ * nv_flashReadNew stores nothing else through the buffer in that mode and
+ * ignores the length for ITEM_FIELD_IDLE, so the length passed is
+ * immaterial.
  */
 u8 aps_bindingTblNvInit(void)
 {
@@ -577,14 +580,12 @@ u8 aps_bindingTblNvInit(void)
 
 			/*
 			 * A binding record keeps only the IEEE address, so
-			 * there is no short address to add it with: this
-			 * passes NWK_ADDR_NONE (0xffff). aps_me_bind_req
-			 * passes NWK_ADDR_UNKNOWN (0xfffe) for the same
-			 * purpose; the two callers differ in Telink's code
-			 * too.
+			 * the device is added with NWK_ADDR_UNKNOWN (0xfffe),
+			 * the address map's marker for "only the IEEE address
+			 * is known", as aps_me_bind_req does.
 			 */
 			if (tl_idxByExtAddr(&addrmapIdx, rec.extAddr) != NV_SUCC) {
-				tl_zbNwkAddrMapAdd(NWK_ADDR_NONE, rec.extAddr,
+				tl_zbNwkAddrMapAdd(NWK_ADDR_UNKNOWN, rec.extAddr,
 				                   &addrmapIdx);
 
 				tl_addrMappingForBind(1, addrmapIdx);
@@ -777,9 +778,10 @@ aps_bindAddrSavePost(aps_me_bind_req_t *pReq, u16 *pDstAddrIdx)
  * which is the only time either count changes.
  *
  * The walk keeps going after a removal rather than stopping, bounded by the
- * live `bound_cnt'. The index also advances after a removal, so a pair
- * that slid into the removed slot is not re-examined; this is Telink's
- * behaviour.
+ * live `bound_cnt', and examines the same index again after a removal,
+ * because the next pair has slid into it; so every copy of the pair goes.
+ * A row is freed, and its count lowered, only once, by the removal that
+ * empties it.
  *
  * Only a long destination writes an address record before the save. A
  * group destination has no IEEE address to record, so the save task is
@@ -822,7 +824,7 @@ u8 aps_me_unbind_req(aps_me_bind_req_t *pReq)
 
 	status = APS_STATUS_INVALID_BINDING;
 
-	for (k = 0; k < aps_binding_tbl.bound_cnt; k++) {
+	for (k = 0; k < aps_binding_tbl.bound_cnt; ) {
 		if (pMapList[k].dstTblIdx == dstRow && pMapList[k].srcTblIdx == srcRow) {
 			/* The pairs after this one move down by one. */
 			memcpy(&pMapList[k], &pMapList[k + 1],
@@ -832,7 +834,8 @@ u8 aps_me_unbind_req(aps_me_bind_req_t *pReq)
 
 			aps_binding_tbl.table[srcRow].src_table.dst_tbl_idx &= (u16)~(1 << dstRow);
 
-			if (!aps_binding_tbl.table[srcRow].src_table.dst_tbl_idx) {
+			if (!aps_binding_tbl.table[srcRow].src_table.dst_tbl_idx
+			    && aps_binding_tbl.table[srcRow].src_table.used) {
 				aps_binding_tbl.src_n_elements--;
 
 				aps_binding_tbl.table[srcRow].src_table.used = 0;
@@ -840,13 +843,16 @@ u8 aps_me_unbind_req(aps_me_bind_req_t *pReq)
 
 			aps_binding_tbl.table[dstRow].dst_table.src_table_index &= (u16)~(1 << srcRow);
 
-			if (!aps_binding_tbl.table[dstRow].dst_table.src_table_index) {
+			if (!aps_binding_tbl.table[dstRow].dst_table.src_table_index
+			    && aps_binding_tbl.table[dstRow].dst_table.used) {
 				aps_binding_tbl.dst_n_elements--;
 
 				aps_binding_tbl.table[dstRow].dst_table.used = 0;
 			}
 
 			status = APS_STATUS_SUCCESS;
+		} else {
+			k++;
 		}
 	}
 

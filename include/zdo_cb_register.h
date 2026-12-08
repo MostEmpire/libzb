@@ -35,6 +35,7 @@
 #include "zdo_attributes.h"   /* zdo_startup_attr_t */
 
 void zdo_zdpCbTblRegister(void *pCbTbl);
+void zdo_touchLinkCbRegister(void *pCb);
 u32 zdo_af_get_syn_rate(void);
 void zdo_af_set_syn_rate(u32 rate);
 u8 zdo_af_get_rejoin_times(void);
@@ -43,6 +44,7 @@ u16 zdo_af_get_rejoin_backoff_time(void);
 u16 zdo_af_get_max_rejoin_backoff_time(void);
 u16 zdo_af_get_rejoin_backoff_iteration(void);
 u16 zdo_af_get_accept_nwk_update_pan_id(void);
+u8 zdo_af_get_accept_nwk_update_channel(void);
 u8 zdo_af_get_mgmtLeave_use_aps_sec(void);
 u8 zdo_af_get_use_tc_sec_on_nwk_key_rotation(void);
 u8 zdo_af_get_scan_attempts(void);

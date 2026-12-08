@@ -247,9 +247,9 @@ void tl_zbMacMcpsDataRequestProc(void *arg)
  * address is about to cover, is read first. The payload length is the frame
  * length less the header length the caller measured.
  *
- * A source PAN id is copied only when the frame carried one. Under PAN id
- * compression the indication's srcPanId is left as it was, holding bytes of
- * the receive indication; the source PAN id is then the destination's.
+ * Under PAN id compression the frame carries no source PAN id: it is the
+ * destination's (IEEE 802.15.4-2006, 7.2.1.1.5), and the indication says
+ * so.
  *
  * The frame-pending bit is acted on only by a device that does not keep its
  * receiver on: it means the coordinator holds more data and the device
@@ -279,6 +279,8 @@ void tl_zbPhyMldeIndication(void *arg, tl_zb_mac_mhr_t *pMhr, u8 hdrLen)
 
 	if (pMhr->panIdMode == MAC_PANID_MODE_BOTH) {
 		pInd->srcPanId = pMhr->srcPanId;
+	} else {
+		pInd->srcPanId = pMhr->dstPanId;
 	}
 
 	pInd->dsn = pMhr->seqNum;

@@ -3,9 +3,10 @@
  *
  * A static software timer (secondTimer) fires once a second and runs every
  * routine on the timeoutsCb list: duplicate rejection and unacknowledged
- * frames in APS, the MAC indirect queue, route discovery and the routing
- * table, broadcast transaction records, link status, neighbour ageing, and
- * the parent announcement. Each keeps its own per-second countdown. The
+ * frames in APS, the MAC indirect queue, route discovery, frames parked in
+ * the network layer's pending table, the routing table, broadcast
+ * transaction records, link status, neighbour ageing, and the parent
+ * announcement. Each keeps its own per-second countdown. The
  * clock also advances g_secondCnt, the stack's uptime in seconds.
  * Interface: second_clock.h.
  */
@@ -37,6 +38,7 @@
 #include "nwk_brc.h"
 #include "nwk_link_status.h"
 #include "nwk_neighbor.h"
+#include "nwk_pend.h"
 #include "nwk_route_disc.h"
 #include "nwk_routing.h"
 #include "zdp_services.h"
@@ -55,14 +57,17 @@ u32 g_secondCnt;
 /*
  * The per-second maintenance list, null-terminated. Everything on it is stack
  * housekeeping: duplicate rejection, unacknowledged APS frames, the MAC
- * indirect queue, route discovery and the routing table, broadcast, link
- * status, neighbours, and the parent announcement.
+ * indirect queue, route discovery, the network layer's pending frames, the
+ * routing table, broadcast, link status, neighbours, and the parent
+ * announcement. The pending frames are aged right after route discovery, so
+ * a discovery that ends this second releases its frames before they expire.
  */
 void (*const timeoutsCb[])(void) = {
 	apsDuplicatePeriodic,
 	apsAckPeriodic,
 	macIndirPeriodic,
 	nwkRouteDiscPeriodic,
+	nwkDataPendPeriodic,
 	nwkRoutingTabPeriodic,
 	nwkBrcPeriodic,
 	nwk_linkStPeriodic,

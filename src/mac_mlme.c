@@ -195,7 +195,8 @@ u8 tl_zbMacCommStatusSend(void *arg, u8 status)
  * requester is too far off to become a child, and answering would only add
  * traffic. Otherwise the beacon is sent if this device is joined and
  * g_zbNwkCtx.joined_pro is clear -- that flag is set when the device joined
- * a non-PRO network as an end device (see tl_zbMacAssociateResponseHandler).
+ * a network of another stack profile as an end device (see
+ * tl_zbNwkParentChoose).
  *
  * The buffer is freed on every path: the beacon is built in the MAC's raw
  * transmit buffer.
@@ -292,7 +293,7 @@ void tl_zbMacStartReqConfirm(void *arg, u8 status)
  * one the answer is NO_SHORT_ADDRESS.
  *
  * Whatever the parameters said, a device with g_zbNwkCtx.joined_pro set
- * (joined a non-PRO network as an end device) refuses with
+ * (joined a network of another stack profile as an end device) refuses with
  * INVALID_PARAMETER.
  *
  * A start that asks for no coordinator realignment is confirmed at once.
@@ -508,9 +509,10 @@ typedef struct {
  * Closing the exchange stops the indirect-data timer and frees and forgets
  * the request buffer, so that a second response is dropped.
  *
- * The short address from the payload is written into the PIB here, whatever
- * the association status says, because the MAC needs it to receive frames
- * addressed to it.
+ * The short address from the payload is written into the PIB only when the
+ * association succeeded (IEEE 802.15.4-2006, 7.5.3.1): the MAC needs it to
+ * receive frames addressed to it, and an unsuccessful response carries no
+ * address this device may use.
  */
 void tl_zbMlmeCmdAssociateRespRecvd(void *pBuf, tl_zb_mac_mhr_t *pMhr, u8 headerLength)
 {
@@ -538,9 +540,11 @@ void tl_zbMlmeCmdAssociateRespRecvd(void *pBuf, tl_zb_mac_mhr_t *pMhr, u8 header
 
 		memcpy(&pCnf->shortAddress, pMsdu, 2);
 
-		memcpy(&g_zbInfo.macPib.shortAddress, &pCnf->shortAddress, 2);
-
 		pCnf->status = pMsdu[MAC_ASSOC_RESP_STATUS_OFF - 1];
+
+		if (pCnf->status == MAC_SUCCESS) {
+			memcpy(&g_zbInfo.macPib.shortAddress, &pCnf->shortAddress, 2);
+		}
 
 		tl_zbPrimitivePost(TL_Q_MAC2NWK, MAC_MLME_ASSOCIATE_CNF, pBuf);
 

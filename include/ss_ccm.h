@@ -32,7 +32,7 @@
 
 #include "fw.h"
 
-u8 ss_keyHash(u8 *key, u8 *data, u8 *result);
+u8 ss_keyHash(u8 *pInput, u8 *pKey, u8 *result);
 u8 aes_ccmEncTran(u8 M, u8 *key, u8 *iv, u8 *mStr, u16 mStrLen, u8 *aStr,
                   u8 aStrLen, u8 *result);
 u8 aes_ccmDecTran(u8 micLen, u8 *key, u8 *iv, u8 *mStr, u16 mStrLen, u8 *aStr,

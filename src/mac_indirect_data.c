@@ -187,14 +187,17 @@ void tl_zbMacIndirectDataTimerCancel(void)
  * EXPIRED while it was being sent: that one gets TRANSACTION_EXPIRED, the
  * status macIndirPeriodic reports when it expires an entry itself.
  *
- * The null test guards only the state read; the status is stored through
- * pEntry unconditionally, so a null entry is written through.
+ * A null entry has nothing to record or retire, and is ignored.
  */
 void macDataPendingListManage(mac_pendingEntry_t *pEntry, u8 status)
 {
 	u8 newStatus = status;
 
-	if (pEntry && pEntry->state == MAC_PENDING_STATE_EXPIRED) {
+	if (!pEntry) {
+		return;
+	}
+
+	if (pEntry->state == MAC_PENDING_STATE_EXPIRED) {
 		newStatus = MAC_STA_TRANSACTION_EXPIRED;
 	}
 
@@ -600,13 +603,12 @@ void tl_zbMacMlmeDataRequestCb(void *arg)
  * It runs from RAM because the acknowledgement has a deadline of a few
  * symbol times (aTurnaroundTime) and this lookup sits inside it.
  *
- * The first entry for the device (one with a buffer, same mode, same
- * address) decides. With fromRxIrq set the caller is about to acknowledge,
- * and the entry is moved to READY, so that tl_zbMacMlmeDataRequestCb sends it
- * -- if it is WAITING or READY; an entry already SENDING or EXPIRED answers
- * "nothing pending", even if a later entry could have been sent. With
- * fromRxIrq clear the answer is always MAC_STA_OUT_OF_CAP, and nothing is
- * changed.
+ * An entry for the device has a buffer, the same mode and the same address.
+ * With fromRxIrq set the caller is about to acknowledge: the first such
+ * entry that is WAITING or READY is moved to READY, so that
+ * tl_zbMacMlmeDataRequestCb sends it, and the answer is MAC_SUCCESS; entries
+ * already SENDING or EXPIRED are passed over. With fromRxIrq clear the
+ * answer is always MAC_STA_OUT_OF_CAP, and nothing is changed.
  *
  * The extended address is compared byte by byte and the short address as a
  * u16 read through the stored tl_zb_addr_t.
@@ -653,7 +655,7 @@ u8 tl_zbMacPendingDataCheck(u8 addrMode, u8 *pAddr, u8 fromRxIrq)
 
 			if ((u8)(pEntry->state - MAC_PENDING_STATE_WAITING)
 			   > MAC_PENDING_STATE_READY - MAC_PENDING_STATE_WAITING) {
-				return status;
+				goto next;
 			}
 
 			pEntry->state = MAC_PENDING_STATE_READY;

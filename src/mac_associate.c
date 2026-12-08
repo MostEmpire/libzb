@@ -442,10 +442,8 @@ typedef struct {
  *
  * If g_zbNwkCtx.joined_pro is set the response is not sent at all and the
  * buffer is freed. nwk_join.c's tl_zbNwkParentChoose sets that flag when
- * this device joined a network of the plain Zigbee stack profile rather
- * than Zigbee PRO, and so associated as an end device: despite its name, it
- * means "not PRO", and here it stops the device answering association
- * requests.
+ * this PRO device joined a network of another stack profile and so acts as
+ * an end device; here it stops the device answering association requests.
  *
  * An MLME-COMM-STATUS.indication is sent only when parking fails. A frame
  * that was parked reports through the transmit path when the device

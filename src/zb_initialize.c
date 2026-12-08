@@ -120,8 +120,11 @@ nv_sts_t zb_info_load(void)
 	                       sizeof(g_zbInfo), (u8 *)&g_zbInfo);
 }
 
-/* Save g_zbInfo to NV: zb_info_load's call with the other verb. */
-void zb_info_save(void)
+/*
+ * Save g_zbInfo to NV: zb_info_load's call with the other verb. The argument
+ * is unused; it makes this a task callback (zb_initialize.h).
+ */
+void zb_info_save(void *arg)
 {
 	nv_flashWriteNew(1, NV_MODULE_ZB_INFO, NV_ITEM_ZB_INFO, sizeof(g_zbInfo),
 	                 (u8 *)&g_zbInfo);

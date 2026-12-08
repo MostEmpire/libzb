@@ -41,6 +41,9 @@
  */
 #define MAC_SCAN_ED_CHANNEL_NONE 0xff
 
+/* tl_zb_mac.h's zb_mac_scan_type_e value for a passive scan. */
+#define PASSIVE_SCAN 2
+
 /* The scan's working state, g_macScanParam. */
 typedef struct {
 	void *timer;                /* +0  */
@@ -49,7 +52,7 @@ typedef struct {
 	u8 scanType;                /* +12 */
 	u8 currentChannel;          /* +13, last channel actually tuned */
 	u8 savedChannel;            /* +14 */
-	u8 durationUnits;           /* +15, (1 << duration) + 1 */
+	u8 scanDuration;            /* +15, the request's, 0..14 */
 	u8 orphanScanDone;          /* +16 */
 	u8 activeScanListCnt;       /* +17 */
 	u8 savedTrxState;           /* +18 */
@@ -67,12 +70,12 @@ typedef struct {
 /*
  * MLME-SCAN.confirm. The optional PAN-descriptor arm of the result list
  * makes the SDK type 224 bytes, but this router records active-scan
- * candidates in its neighbour table instead, and buffers do not reserve room
- * for the whole arm. Most consumers read only the header or the energy
- * values actually present; zdo_nwkUpdateNotifyRespSend copies all 224
- * bytes, 16 of them beyond the end of a 208-byte pool slot. Do not clear
- * sizeof(this type) when initialising a buffer: the type's size is not the
- * allocation's.
+ * candidates in its neighbour table instead. The confirm is written over the
+ * request at the start of a 208-byte pool buffer (zb_buf_t: a 192-byte
+ * payload slot, then the buffer header), which does not hold the whole arm;
+ * only the 8-byte header and the energy values actually present (at most 16)
+ * are written. Do not clear or copy sizeof(this type) of a buffer: the
+ * type's size is not the allocation's.
  */
 typedef struct {
 	u8 status;                  /* +0 */

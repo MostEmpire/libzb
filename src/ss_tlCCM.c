@@ -124,6 +124,9 @@
 #define SS_HMAC_BUF_LEN             128
 #define SS_HMAC_MAX_MSG_LEN         (SS_HMAC_BUF_LEN - SS_HASH_BLOCK_LEN)
 
+/* ss_ttlMAC's answer when no MAC was produced. */
+#define SS_HMAC_FAIL                1
+
 /*
  * The source lines ss_ttlMAC reports with its two exceptions.
  * sys_exceptionPost takes (line, event), and the SDK's ZB_EXCEPTION_POST
@@ -186,14 +189,9 @@ typedef union {
  * leaving the tail of the working block alone would mix in whatever the
  * previous block left there.
  *
- * The running total of padded lengths is accumulated in a byte, and it can
- * wrap. Both regions are rounded up to whole blocks before they are added, so
- * the wrap comes as soon as roundUp16(authLen + 2) + roundUp16(msgLen)
- * exceeds 255 -- with no authenticated data, a message of 225 bytes. Past
- * that the total comes out small, the chain stops early, and the code is
- * computed over a prefix of the message. It cannot be reached in service: a
- * frame that gets here is bounded by the 127-byte MAC payload, so the two
- * rounded regions together stay under 160.
+ * The lengths and the running total are kept in words, so the chain covers
+ * every byte of both regions for any authLen and msgLen the signature can
+ * carry.
  *
  * The M field is three bits wide, so a MIC length whose (len - 2) / 2
  * exceeds seven is truncated rather than spilling into the Adata and
@@ -208,9 +206,9 @@ u8 aes_ccmAuthTran(u8 micLen, u8 *pKey, u8 *pNonce, u8 *pMsg, u16 msgLen,
 	u8 *pAuthBuf;
 	u32 offset;
 	u32 total;
-	u8  padLen;
-	u8  authLeft;
-	u8  msgBlock;
+	u32 padLen;
+	u32 authLeft;
+	u32 msgBlock;
 	u8  i;
 
 	flags.bf.reserved = 0;
@@ -236,20 +234,20 @@ u8 aes_ccmAuthTran(u8 micLen, u8 *pKey, u8 *pNonce, u8 *pMsg, u16 msgLen,
 
 	memcpy(pAuthBuf + AES_CCM_AUTH_LEN_PREFIX, pAuth, authLen);
 
-	authLeft = (u8)(authLen + AES_CCM_AUTH_LEN_PREFIX);
+	authLeft = (u32)authLen + AES_CCM_AUTH_LEN_PREFIX;
 
 	memset(x, 0, AES_BLOCK_LEN);
 
 	padLen = authLeft;
 
 	if (padLen & AES_CCM_BLOCK_MASK) {
-		padLen = (u8)((padLen & ~AES_CCM_BLOCK_MASK) + AES_BLOCK_LEN);
+		padLen = (padLen & ~AES_CCM_BLOCK_MASK) + AES_BLOCK_LEN;
 	}
 
-	padLen = (u8)(padLen + msgLen);
+	padLen = padLen + msgLen;
 
 	if (msgLen & AES_CCM_BLOCK_MASK) {
-		padLen = (u8)((padLen & ~AES_CCM_BLOCK_MASK) + AES_BLOCK_LEN);
+		padLen = (padLen & ~AES_CCM_BLOCK_MASK) + AES_BLOCK_LEN;
 	}
 
 	total    = padLen + AES_BLOCK_LEN;
@@ -266,7 +264,7 @@ u8 aes_ccmAuthTran(u8 micLen, u8 *pKey, u8 *pNonce, u8 *pMsg, u16 msgLen,
 		if (authLeft > AES_CCM_BLOCK_MASK) {
 			memcpy(block, pAuthBuf + offset, AES_BLOCK_LEN);
 
-			authLeft = (u8)(authLeft - AES_BLOCK_LEN);
+			authLeft = authLeft - AES_BLOCK_LEN;
 		} else if (authLeft) {
 			memcpy(block, pAuthBuf + offset, authLeft);
 			memset(block + authLeft, 0,
@@ -278,7 +276,7 @@ u8 aes_ccmAuthTran(u8 micLen, u8 *pKey, u8 *pNonce, u8 *pMsg, u16 msgLen,
 			memcpy(block, pMsg + msgBlock * AES_BLOCK_LEN,
 			       AES_BLOCK_LEN);
 
-			msgBlock = (u8)(msgBlock + 1);
+			msgBlock = msgBlock + 1;
 			msgLen   = (u16)(msgLen - AES_BLOCK_LEN);
 			authLeft = 0;
 		} else {
@@ -326,10 +324,9 @@ u8 aes_ccmAuthTran(u8 micLen, u8 *pKey, u8 *pNonce, u8 *pMsg, u16 msgLen,
  * falls through to the length rounding, which reaches zero and returns
  * anyway. The two paths agree on the answer.
  *
- * The block count is worked out in a u8: the rounding is done on the payload
- * length truncated to eight bits, and rounding up wraps to zero for any
- * truncated length above 240, which returns without encrypting anything. A
- * Zigbee payload cannot reach 241 bytes, so this does not arise in service.
+ * The payload length rounded up to whole blocks, and the loop over it, are
+ * kept in words, so every byte of any payload the u16 length can describe is
+ * covered.
  *
  * The inner loop is bounded twice: by the key stream (sixteen bytes is a
  * block, so the block boundary ends it) and by the payload (the early exit
@@ -345,9 +342,9 @@ u8 aes_ccmBaseTran(u8 micLen, u8 *pKey, u8 *pNonce, u8 *pMsg, u16 msgLen,
 	u8  keyStream[AES_BLOCK_LEN];
 	u8 *pKeyStream;
 	u16 counter;
-	u16 i;
+	u32 i;
 	s32 j;
-	u8  blockLen;
+	u32 blockLen;
 
 	ctrBlock[0] = CCM_CTR_FLAGS;
 
@@ -458,16 +455,22 @@ u8 ss_ccmEncryption(u8 *pKey, u8 *pNonce, u8 authLen, u8 *pAuth, u8 msgLen,
  * fails, and the return value is the only thing that says whether what is
  * now in it can be trusted.
  *
- * The payload length is narrowed to a byte before it reaches either call;
- * the MIC pointer uses the un-narrowed difference. A frame shorter than its
- * MIC (msgLen 0..3) therefore asks for 252..255 bytes of payload, and the
- * APS path reaches here without a length check.
+ * A message shorter than the MIC cannot be authentic (spec 4.3.1.2 and
+ * 4.4.1.2: there is nothing to check it against), so it fails at once,
+ * without touching the buffer.
  */
 u8 ss_ccmDecryption(u8 *pKey, u8 *pNonce, u8 authLen, u8 *pAuth, u8 msgLen,
                     u8 *pMsg)
 {
-	u8 *pMic = pMsg + (msgLen - SS_CCM_MIC_LEN);
-	u8  len  = msgLen - SS_CCM_MIC_LEN;
+	u8 *pMic;
+	u8  len;
+
+	if (msgLen < SS_CCM_MIC_LEN) {
+		return AES_CCM_AUTH_FAIL;
+	}
+
+	pMic = pMsg + (msgLen - SS_CCM_MIC_LEN);
+	len  = msgLen - SS_CCM_MIC_LEN;
 
 	aes_ccmDecTran(SS_CCM_MIC_LEN, pKey, pNonce, pMsg, len, pAuth, authLen,
 	               pMic);
@@ -486,13 +489,15 @@ u8 ss_ccmDecryption(u8 *pKey, u8 *pNonce, u8 authLen, u8 *pAuth, u8 msgLen,
  * way the sender did. A MIC length of zero passes: that is a security level
  * with no integrity code, where the caller has asked for none.
  *
- * The comparison is byte by byte and returns on the first difference; it is
- * not constant-time.
+ * The comparison runs in constant time: every byte is compared and the
+ * differences are gathered into one value, so how long the check takes does
+ * not tell a forger how many leading bytes of a guessed MIC were right.
  */
 u8 aes_ccmDecAuthTran(u8 micLen, u8 *pKey, u8 *pNonce, u8 *pMsg, u16 msgLen,
                       u8 *pAuth, u8 authLen, u8 *pMic)
 {
 	u8 mic[AES_CCM_MIC_MAX_LEN];
+	u8 diff;
 	u8 i;
 
 	if (aes_ccmAuthTran(micLen, pKey, pNonce, pMsg, msgLen, pAuth, authLen,
@@ -500,10 +505,14 @@ u8 aes_ccmDecAuthTran(u8 micLen, u8 *pKey, u8 *pNonce, u8 *pMsg, u16 msgLen,
 		return AES_CCM_AUTH_FAIL;
 	}
 
+	diff = 0;
+
 	for (i = 0; i < micLen; i++) {
-		if (pMic[i] != mic[i]) {
-			return AES_CCM_AUTH_FAIL;
-		}
+		diff |= pMic[i] ^ mic[i];
+	}
+
+	if (diff) {
+		return AES_CCM_AUTH_FAIL;
 	}
 
 	return AES_CCM_AUTH_OK;
@@ -528,8 +537,10 @@ u8 aes_ccmDecAuthTran(u8 micLen, u8 *pKey, u8 *pNonce, u8 *pMsg, u16 msgLen,
  *
  * A message longer than 112 bytes and a failed allocation are both reported
  * as exceptions and produce no output; the caller's buffer is left as it was.
+ * Returns 0 when the MAC was written, SS_HMAC_FAIL when it was not, so that a
+ * caller never goes on to use an output that was never produced.
  */
-void ss_ttlMAC(u8 msgLen, u8 *pMsg, u8 *pKey, u8 *pOut)
+u8 ss_ttlMAC(u8 msgLen, u8 *pMsg, u8 *pKey, u8 *pOut)
 {
 	u8  outerBlock[SS_HASH_BLOCK_LEN * 2];
 	u8 *pInnerBlock;
@@ -540,7 +551,7 @@ void ss_ttlMAC(u8 msgLen, u8 *pMsg, u8 *pKey, u8 *pOut)
 		sys_exceptionPost(SS_TTL_MAC_TOO_LONG_SRC_LINE,
 		                  SYS_EXCEPTTION_COMMON_PARAM_ERROR);
 
-		return;
+		return SS_HMAC_FAIL;
 	}
 
 	pInnerBlock = ev_buf_allocate(SS_HMAC_BUF_LEN);
@@ -549,7 +560,7 @@ void ss_ttlMAC(u8 msgLen, u8 *pMsg, u8 *pKey, u8 *pOut)
 		sys_exceptionPost(SS_TTL_MAC_NO_BUF_SRC_LINE,
 		                  SYS_EXCEPTTION_COMMON_BUFFER_OVERFLOWN);
 
-		return;
+		return SS_HMAC_FAIL;
 	}
 
 	for (i = 0; i < SS_HASH_BLOCK_LEN; i++) {
@@ -570,6 +581,8 @@ void ss_ttlMAC(u8 msgLen, u8 *pMsg, u8 *pKey, u8 *pOut)
 	tl_cryHashFunction(outerBlock, SS_HASH_BLOCK_LEN * 2, pOut);
 
 	ev_buf_free(pInnerBlock);
+
+	return 0;
 }
 
 /*
@@ -675,17 +688,16 @@ void ss_mmoHash(u8 *data, u8 len, u8 *result)
 }
 
 /*
- * Key hashing (spec B.1.4): the keyed hash of a one-byte message,
- * as used to derive the key-transport key (message 0x00) and the key-load
- * key (message 0x02) from a link key. Note the argument order: `key' is the
- * one-byte message and `data' is the HMAC key. Writes the sixteen-byte hash
- * to result and always returns 0.
+ * Key hashing (spec B.1.4): the keyed hash of a one-byte message, as used to
+ * derive the key-transport key (input 0x00), the key-load key (input 0x02)
+ * and the verify-key hash (input 0x03) from a link key. pInput is the
+ * one-byte message and pKey the sixteen-byte link key. Writes the
+ * sixteen-byte hash to result and returns 0, or non-zero when the hash could
+ * not be computed (result is then not written).
  */
-u8 ss_keyHash(u8 *key, u8 *data, u8 *result)
+u8 ss_keyHash(u8 *pInput, u8 *pKey, u8 *result)
 {
-	ss_ttlMAC(1, key, data, result);
-
-	return 0;
+	return ss_ttlMAC(1, pInput, pKey, result);
 }
 
 /*

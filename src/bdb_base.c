@@ -76,17 +76,11 @@
 #define ZB_EXTPANID_ZERO(addr)  (memset((addr), 0, EXT_ADDR_LEN))
 
 /*
- * How far up the channel mask bdb_scanCfg looks: fifteen bit positions
- * starting at eleven, so bits 11 to 25.
- *
- * That is one short of the band. The 2.4 GHz band is channels 11 to 26
- * inclusive, sixteen of them (the SDK's TL_ZB_MAC_CHANNEL_NUM is 16), but
- * Telink's loop runs fifteen times. A mask that includes channel 26 has it
- * scanned and not counted, so the interval between scans comes out one
- * channel short of the time a scan takes. The constant is named for what it
- * does.
+ * How far up the channel mask bdb_scanCfg looks: sixteen bit positions
+ * starting at eleven, so bits 11 to 26, the whole 2.4 GHz band (the SDK's
+ * TL_ZB_MAC_CHANNEL_NUM).
  */
-#define BDB_SCAN_CHANNEL_BITS       15
+#define BDB_SCAN_CHANNEL_BITS       16
 
 /*
  * Added to the computed scan time before it becomes the interval between
@@ -194,7 +188,7 @@ void bdb_touchLinkPreCfg(u8 endpoint, bdb_commissionSetting_t *pSetting,
  * actually use. The parameter is stored as the NWK scan duration.
  *
  * The arithmetic is int-typed, so the division is signed; nothing here can
- * be negative. See BDB_SCAN_CHANNEL_BITS for why channel 26 is not counted.
+ * be negative. Every channel of the band in the mask is counted.
  */
 void bdb_scanCfg(u32 chanMask, u8 duration)
 {

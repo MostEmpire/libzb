@@ -53,16 +53,17 @@
 /* The beacon payload is a fixed fifteen bytes. */
 #define ZB_MAC_BEACON_PAYLOAD_LEN       15
 
-/*
- * The number of channels the energy scan judges, counting from
- * TL_ZB_MAC_CHANNEL_START (sdk_zb_mac.h), and the energy above which a
- * channel is considered too noisy to form a network on.
- */
-#define NWK_FORMATION_CHANNEL_NUM       15
+/* The energy above which a channel is considered too noisy to form on. */
 #define NWK_FORMATION_ENERGY_THRESHOLD  60
 
 /* The PAN id that means "not chosen". */
 #define NWK_PAN_ID_UNASSIGNED           0xffff
+
+/*
+ * The largest PAN id a coordinator may choose (Zigbee specification
+ * 3.2.2.3.3: a new PAN id is a value from 0x0000 to 0x3fff).
+ */
+#define NWK_PAN_ID_MAX                  0x3fff
 
 /*
  * Ask the MAC to start the network this device has decided to form.
@@ -263,15 +264,17 @@ void tl_zbNwkNlmeNetworkFormationRequestHandler(void *arg)
  * The energy scan finished. Throw away the noisy channels and look for
  * networks on what is left.
  *
- * The readings are copied into the network context first, into the formation
- * scratch that exists for exactly this -- the confirm buffer is about to be
- * reused as the next request, so anything worth keeping has to move out of it.
+ * The MAC reports one reading per channel it scanned, in ascending channel
+ * order, packed from the start of the list (IEEE 802.15.4-2006, 7.1.11.2:
+ * EnergyDetectList holds one value for each channel scanned). The readings
+ * are therefore walked alongside the channel mask, one for each channel in
+ * it, and each is copied into the formation scratch in the network context
+ * at its channel's own index: the confirm buffer is about to be reused as the
+ * next request, and the active scan's confirm looks the energy up by channel.
  *
- * A channel is dropped when its energy is above sixty, and only channels
- * that were in the mask to begin with are looked at. The loop covers fifteen
- * channels and not sixteen: the readings are indexed from channel eleven, so
- * this judges 11 through 25 and leaves channel 26 in the mask whatever its
- * energy, as Telink's library does.
+ * Every channel from 11 to 26 that is in the mask is judged, and one whose
+ * energy is above sixty is dropped from the mask. A channel the list holds no
+ * reading for (it is shorter than the mask) stays in, with energy zero.
  *
  * If every channel was dropped there is nowhere to form, and the request
  * fails the same way a busy stack fails it: a startup failure written over the
@@ -290,22 +293,34 @@ void tl_zbNwkFormationEdScanConfirm(void *arg)
 	nlme_nwkFormation_cnf_t *pFormCnf = arg;
 	u32 mask;
 	u32 scanChannels;
-	u32 i;
+	u32 channel;
+	u8  energy;
+	u8  idx;
 
-	memcpy(g_zbNwkCtx.formationInfo.energy_detect, pCnf->resultList.energyDetectList,
-	       TL_ZB_MAC_CHANNEL_NUM);
+	memset(g_zbNwkCtx.formationInfo.energy_detect, 0, TL_ZB_MAC_CHANNEL_NUM);
 
 	scanChannels = g_zbNwkCtx.scanChannels;
 
-	mask = 1 << TL_ZB_MAC_CHANNEL_START;
+	idx = 0;
 
-	for (i = 0; i < NWK_FORMATION_CHANNEL_NUM; i++) {
-		if ((scanChannels & mask)
-		   && pCnf->resultList.energyDetectList[i] > NWK_FORMATION_ENERGY_THRESHOLD) {
-			scanChannels ^= mask;
+	for (channel = TL_ZB_MAC_CHANNEL_START;
+	    channel <= TL_ZB_MAC_CHANNEL_STOP; channel++) {
+		mask = 1 << channel;
+
+		if (!(scanChannels & mask)
+		   || idx >= pCnf->resultListSize
+		   || idx >= TL_ZB_MAC_CHANNEL_NUM) {
+			continue;
 		}
 
-		mask <<= 1;
+		energy = pCnf->resultList.energyDetectList[idx++];
+
+		g_zbNwkCtx.formationInfo.energy_detect[
+			channel - TL_ZB_MAC_CHANNEL_START] = energy;
+
+		if (energy > NWK_FORMATION_ENERGY_THRESHOLD) {
+			scanChannels ^= mask;
+		}
 	}
 
 	g_zbNwkCtx.scanChannels = scanChannels;
@@ -337,25 +352,22 @@ void tl_zbNwkFormationEdScanConfirm(void *arg)
  * The energy scan already dropped the noisy channels; this one heard which of
  * the survivors already have networks on them, and what it heard is in the
  * addition neighbour table. The first pass turns that table into a count of
- * networks per channel, which is what the choice is made on.
+ * networks per channel, which is what the choice is made on; the counts are
+ * cleared first, so an earlier formation attempt does not add to them.
  *
  * The channel is chosen on two keys: fewest networks first, lowest measured
  * energy as the tie-break. A channel with no networks ends the search at
  * once -- nothing can beat it on the first key and the second cannot matter --
  * and that exit also skips the PAN id search below, because a channel with
- * nobody on it has nobody to collide with (only an unassigned PAN id is
- * replaced, by a random one).
+ * nobody on it has nobody to collide with.
  *
- * On any other channel the identifier has to be checked. The search walks the
- * candidate table for a network using this identifier on the chosen channel,
- * and on a collision bumps the identifier and carries on -- but only while
- * the identifier is still this device's own configured one. An identifier of
- * 0xffff is not usable, so it is redrawn at random.
- *
- * A collision on an identifier that is neither the configured one nor 0xffff
- * restarts the walk without changing anything, and then never terminates:
- * if the configured PAN id and the next one are both in use on the chosen
- * channel, formation hangs here. Telink's library behaves the same way.
+ * The configured PAN id (the MAC PIB's) is kept if it is free. The
+ * unassigned value 0xffff is replaced by a random id from 0x0000-0x3fff
+ * (Zigbee specification 3.2.2.3.3). On a busy channel the candidate table is
+ * then walked for a network using the identifier on the chosen channel, and
+ * each collision moves to the next identifier, wrapping within 0x0000-0x3fff,
+ * and walks again. The table holds at most `num' networks, so at most `num'
+ * identifiers can collide and the search ends within num + 1 walks.
  *
  * With no usable channel, or none chosen, the formation fails with a startup
  * failure and the state returns to idle; otherwise tl_zbMlmeStartSend starts
@@ -375,10 +387,18 @@ void tl_zbNwkFormationActiveScanConfirm(void *arg)
 	u8  bestEnergy;
 	u8  count;
 	u8  energy;
+	u32 tries;
 
 	panId = g_zbInfo.macPib.panId;
 
+	if (panId == NWK_PAN_ID_UNASSIGNED) {
+		panId = (u16)drv_u32Rand() & NWK_PAN_ID_MAX;
+	}
+
 	num = tl_zbAdditionNeighborTableNumGet();
+
+	memset(g_zbNwkCtx.formationInfo.channel_pan_count, 0,
+	       TL_ZB_MAC_CHANNEL_NUM);
 
 	for (i = 0; i < num; i++) {
 		pEntry = tl_zbAdditionNeighborEntryGetFromIdx(i);
@@ -435,52 +455,31 @@ void tl_zbNwkFormationActiveScanConfirm(void *arg)
 		bestCount = count;
 	}
 
-	if (channel <= TL_ZB_MAC_CHANNEL_STOP) {
-		/*
-		 * Broke out on a channel nobody is using: there is nothing there to
-		 * collide with, so the identifier this device already holds is free
-		 * -- unless it is the unassigned one, which never is.
-		 */
-		if (panId == NWK_PAN_ID_UNASSIGNED) {
-			panId = (u16)drv_u32Rand();
-		}
-	} else {
+	if (channel > TL_ZB_MAC_CHANNEL_STOP) {
+		/* No empty channel: make sure the identifier is free on this one. */
 		if (bestChannel < TL_ZB_MAC_CHANNEL_START) {
 			goto FAIL;
 		}
 
-		for (;;) {
-			/* An unassigned identifier is redrawn, on entry and on each retry. */
-			if (panId == NWK_PAN_ID_UNASSIGNED) {
-				panId = (u16)drv_u32Rand();
-			}
-
-			if (!num) {
-				break;
-			}
-
+		for (tries = 0; tries <= num; tries++) {
 			for (i = 0; i < num; i++) {
 				pEntry = tl_zbAdditionNeighborEntryGetFromIdx(i);
 
-				if (pEntry->panId != panId
-				   || pEntry->logicChannel != bestChannel) {
-					continue;
-				}
-
-				if (panId != g_zbInfo.macPib.panId) {
+				if (pEntry && pEntry->panId == panId
+				   && pEntry->logicChannel == bestChannel) {
 					break;
 				}
-
-				if (panId == NWK_PAN_ID_UNASSIGNED) {
-					break;
-				}
-
-				panId++;
 			}
 
 			if (i == num) {
 				break;
 			}
+
+			panId = (panId + 1) & NWK_PAN_ID_MAX;
+		}
+
+		if (tries > num) {
+			goto FAIL;
 		}
 	}
 

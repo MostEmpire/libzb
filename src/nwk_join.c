@@ -145,9 +145,6 @@ extern tl_zb_mac_ctx_t g_zbMacCtx __attribute__((aligned(4)));	/* this unit sees
  */
 #define NWK_REJOIN_RESP_MAX_RETRIES     3
 
-/* Stack profile 0x01 is plain Zigbee; 0x02 is Zigbee PRO. */
-#define ZB_STACK_PROFILE_ZIGBEE         1
-
 /* The admission check's refusal status. */
 #define NWK_JOIN_REFUSED                   1
 
@@ -246,6 +243,26 @@ tl_nwkJoinCnfFill(nlme_join_cnf_t *pCnf)
 	memcpy(pCnf->extPANId, g_zbInfo.nwkNib.extPANId, 8);
 
 	pCnf->activeChannel = g_zbMacCtx.curChannel;
+}
+
+/*
+ * tl_zbNwkAddrMapAdd, also reporting in *pCreated whether the add took a new
+ * entry off the free list -- the only case in which it raises the map's valid
+ * count -- so that a join which fails afterwards can undo exactly that with
+ * tl_zbNwkAddrMapDelete. An add that completed or updated an existing entry
+ * is left in place: that entry describes a device known before the join.
+ */
+static u8 nwkJoinAddrMapAdd(u16 shortAddr, u8 *pExtAddr, u16 *pIdx,
+                            u8 *pCreated)
+{
+	u32 validNum = g_nwkAddrMap.validNum;
+	u8 status;
+
+	status = tl_zbNwkAddrMapAdd(shortAddr, pExtAddr, pIdx);
+
+	*pCreated = !status && g_nwkAddrMap.validNum > validNum;
+
+	return status;
 }
 
 /*
@@ -915,11 +932,19 @@ STOP:
  * after it fails, and it is why tl_zbNlmeRejoinRespTimeoutCb clears the same
  * bit when it gives up on one.
  *
- * A stack profile of 1 is plain Zigbee rather than PRO, and joining such a
- * network costs this device its router role -- `capabilityInfo.devType' is
- * cleared, so it associates as an end device. The flag set alongside it is
- * named `joined_pro' (as in the SDK's nwk_ctx.h), yet it is set exactly when
- * the network is not PRO: the name looks inverted.
+ * The choice also settles g_zbNwkCtx.joined_pro (the SDK's name, kept
+ * because nwk_ctx_t is an SDK type). It means "joined across stack profiles":
+ * this Zigbee PRO device (stack profile 2) has chosen a parent on a network
+ * of another profile, such as plain Zigbee (profile 1), on which a PRO
+ * device may only take part as an end device. It is set when the chosen
+ * parent's stack profile differs from the NIB's, and then the device type
+ * bit of the NIB capability is cleared so this device joins as an end device
+ * and its MAC does not act as a router (beacons, association responses,
+ * MLME-START). It is cleared when the parent is on a network of this
+ * device's own profile -- a PRO network -- so a PRO join keeps the router
+ * role even after an earlier cross-profile join. Candidates of another
+ * profile are not potential parents (nwk_discovery.c), so in practice the
+ * flag stays clear.
  */
 tl_zb_addition_neighbor_entry_t *tl_zbNwkParentChoose(u8 *pExtPanId, u32 rejoin)
 {
@@ -985,9 +1010,10 @@ tl_zb_addition_neighbor_entry_t *tl_zbNwkParentChoose(u8 *pExtPanId, u32 rejoin)
 		return pBest;
 	}
 
-	if (pBest->stackProfile == ZB_STACK_PROFILE_ZIGBEE) {
-		g_zbNwkCtx.joined_pro = 1;
+	g_zbNwkCtx.joined_pro =
+		pBest->stackProfile != g_zbInfo.nwkNib.stackProfile;
 
+	if (g_zbNwkCtx.joined_pro) {
 		g_zbInfo.nwkNib.capabilityInfo.devType = 0;
 	}
 
@@ -1113,8 +1139,9 @@ void tl_zbNwkRejoinReqCmdHandler(void *arg, nwk_hdr_t *pNwkHdr,
  * NWK_UNAUTH_CHILD_TABLE_LIFE_TIME to authenticate. An end device's timeout
  * is the NIB's default (10 s for 0, else 60 s << n). An existing neighbour's
  * depth is retained; a new entry gets min(depth + 1, maxDepth). The caller's
- * address is written only after the neighbour update succeeds. An address map
- * entry added before a failed neighbour update is not rolled back.
+ * address is written only after the neighbour update succeeds. When the
+ * neighbour update fails, an address map entry this admission created is
+ * deleted again, so a refused joiner leaves nothing behind.
  */
 u8 tl_zbNwkJoinAccept__clone0(u8 *pExtAddress, u32 capability,
                               u16 *pShortAddress, u32 rejoin, u8 secured)
@@ -1125,6 +1152,7 @@ u8 tl_zbNwkJoinAccept__clone0(u8 *pExtAddress, u32 capability,
 	u16 addrmapIdx = 0;
 	u16 shortAddress = NWK_ADDR_UNKNOWN;   /* none allocated yet */
 	u8 unsecuredRejoin = rejoin && !secure;
+	u8 mapCreated = 0;
 	tl_zb_normal_neighbor_entry_t *pOld;
 	tl_zb_normal_neighbor_entry_t entry;
 	capInfo.raw = capability;
@@ -1155,7 +1183,8 @@ u8 tl_zbNwkJoinAccept__clone0(u8 *pExtAddress, u32 capability,
 		} else {
 			shortAddress = *pShortAddress;
 		}
-		if (tl_zbNwkAddrMapAdd(shortAddress, pExtAddress, &addrmapIdx)) {
+		if (nwkJoinAddrMapAdd(shortAddress, pExtAddress, &addrmapIdx,
+		                      &mapCreated)) {
 			return NWK_JOIN_REFUSED;
 		}
 	}
@@ -1186,6 +1215,9 @@ u8 tl_zbNwkJoinAccept__clone0(u8 *pExtAddress, u32 capability,
 	entry.lqi = NWK_UNMEASURED_LINK_LQI;
 	entry.outgoingCost = 1;
 	if (!tl_zbNeighborTableUpdate(&entry, 1)) {
+		if (mapCreated) {
+			tl_zbNwkAddrMapDelete(addrmapIdx);
+		}
 		return NWK_JOIN_REFUSED;
 	}
 	*pShortAddress = shortAddress;
@@ -1271,12 +1303,14 @@ void tl_zbNwkRejoinScanConfirm(void *arg)
  * MLME-ASSOCIATE.confirm. It is consumed only while there is no established
  * parent; otherwise the buffer is just freed.
  *
- * Success takes the address the parent gave us, then installs the chosen
- * parent (address map, neighbour entry, ctx.parent, our depth as the parent's
- * plus one, capped at maxDepth), then adds our own address map entry even if
- * installing the parent failed -- the result of that last add is ignored; the
- * parent admission result is the join status. The touchlink attribute-clear
- * hook, if registered, runs first.
+ * Success takes the address the parent gave us, adds our own address map
+ * entry, then installs the chosen parent (address map, neighbour entry,
+ * ctx.parent, our depth as the parent's plus one, capped at maxDepth). Both
+ * are needed for the join to stand, so the join status is
+ * NWK_STATUS_NEIGHBOR_TABLE_FULL if either address map add or the neighbour
+ * update fails, and then the address map entries this confirm created are
+ * deleted again. The touchlink attribute-clear hook, if registered, runs
+ * first.
  *
  * A failed association retries with the next candidate from the saved
  * discovery confirm while candidates remain. Otherwise that buffer is freed
@@ -1298,6 +1332,9 @@ void tl_zbMacMlmeAssociateConfirmHandler(void *arg)
 		tl_zb_addition_neighbor_entry_t *pParent;
 		tl_zb_normal_neighbor_entry_t entry;
 		u16 addrmapIdx;
+		u16 ownIdx;
+		u8  parentCreated = 0;
+		u8  ownCreated = 0;
 
 		if (g_nwkUpLayerCb.attrClrCb) {
 			g_nwkUpLayerCb.attrClrCb();
@@ -1316,7 +1353,12 @@ void tl_zbMacMlmeAssociateConfirmHandler(void *arg)
 		entry.outgoingCost = 1;
 		entry.depth = pParent->depth;
 
-		status = tl_zbNwkAddrMapAdd(pParent->shortAddr, pCnf->parentAddress, &addrmapIdx);
+		status = nwkJoinAddrMapAdd(pCnf->shortAddress, g_zbInfo.macPib.extAddress,
+		                           &ownIdx, &ownCreated);
+		if (!status) {
+			status = nwkJoinAddrMapAdd(pParent->shortAddr, pCnf->parentAddress,
+			                           &addrmapIdx, &parentCreated);
+		}
 		if (!status) {
 			entry.addrmapIdx = addrmapIdx;
 			status = NWK_STATUS_NEIGHBOR_TABLE_FULL;
@@ -1325,9 +1367,13 @@ void tl_zbMacMlmeAssociateConfirmHandler(void *arg)
 				g_zbInfo.nwkNib.depth = entry.depth
 				                        + (entry.depth < g_zbInfo.nwkNib.maxDepth);
 				status = 0;
+			} else if (parentCreated) {
+				tl_zbNwkAddrMapDelete(addrmapIdx);
 			}
 		}
-		tl_zbNwkAddrMapAdd(pCnf->shortAddress, g_zbInfo.macPib.extAddress, &addrmapIdx);
+		if (status && ownCreated) {
+			tl_zbNwkAddrMapDelete(ownIdx);
+		}
 
 		if (g_zbNwkCtx.joinCandidateList) {
 			zb_buf_free(g_zbNwkCtx.joinCandidateList);
@@ -1358,9 +1404,12 @@ void tl_zbMacMlmeAssociateConfirmHandler(void *arg)
  * request, an orphan scan (rejoin method "direct"), or an active scan (NWK
  * rejoin, or change channel). Invalid methods simply free the buffer.
  *
- * The association path selects a candidate before rejecting an already
- * joined device, so that selection consumes the candidate's potentialParent
- * bit even on rejection.
+ * The association path rejects an already joined device before it selects
+ * a candidate, so a rejected request leaves every candidate's
+ * potentialParent bit as it was. When the chosen parent is on a network of a
+ * different stack profile (g_zbNwkCtx.joined_pro, see tl_zbNwkParentChoose)
+ * the device type bit is cleared in the capability taken from the request,
+ * so this device associates as an end device.
  *
  * The scan fields are saved before the buffer is overwritten. The rejoin
  * path reads the capabilities after posting the scan and sets the state
@@ -1409,11 +1458,11 @@ void tl_zbNwkNlmeJoinRequestHandler(void *arg)
 	case NLME_REJOIN_METHOD_ASSOCIATION:{
 		tl_zb_addition_neighbor_entry_t *pParent;
 		mac_associateReq_t *pAssoc = arg;
-		pParent = tl_zbNwkParentChoose(pReq->extPANId, 0);
 		if (g_zbNwkCtx.joined) {
 			tl_zbNwkJoinCnfSend(arg, NWK_STATUS_INVALID_REQUEST);
 			return;
 		}
+		pParent = tl_zbNwkParentChoose(pReq->extPANId, 0);
 		if (!pParent) {
 			tl_zbNwkJoinCnfSend(arg, NWK_STATUS_NOT_PERMITTED);
 			return;
@@ -1429,6 +1478,9 @@ void tl_zbNwkNlmeJoinRequestHandler(void *arg)
 		}
 		g_zbInfo.nwkNib.capabilityInfo.raw = pReq->capabilityInfo;
 		g_zbInfo.macPib.rxOnWhenIdle = (pReq->capabilityInfo >> 3) & 1;
+		if (g_zbNwkCtx.joined_pro) {
+			g_zbInfo.nwkNib.capabilityInfo.devType = 0;
+		}
 		g_zbNwkCtx.join.assocJoin.pParent = pParent;
 
 		memset(pAssoc, 0, sizeof(*pAssoc));
@@ -1463,11 +1515,15 @@ void tl_zbNwkNlmeJoinRequestHandler(void *arg)
  * Outside a rejoin, refusal goes directly to the join confirmation
  * (NWK_STATUS_NOT_PERMITTED).
  *
- * On success the new address is taken, and during a rejoin the candidate
- * becomes the parent (replacing an old parent entry that does not match it).
- * Both address map insertion results and the neighbour update result are
- * ignored on this path, and unlike the association confirm it does not store
- * ctx.parent.
+ * On success this device's own address map entry is added for the new
+ * address, and during a rejoin the candidate becomes the parent (replacing an
+ * old parent entry that does not match it): its address map entry and
+ * neighbour entry are added and ctx.parent is set, as the association
+ * confirm does. Only then is the new address taken into the PIB and NIB. If
+ * an address map add or the neighbour update fails, the address map entries
+ * this response created are deleted again and the response is treated as a
+ * refusal: a rejoin moves on to its next candidate, and otherwise the join
+ * confirmation reports NWK_STATUS_NOT_PERMITTED.
  */
 void tl_zbNwkRejoinRespCmdHandler(void *arg, nwk_hdr_t *pNwkHdr, nwkCmd_t *pCmd)
 {
@@ -1475,6 +1531,9 @@ void tl_zbNwkRejoinRespCmdHandler(void *arg, nwk_hdr_t *pNwkHdr, nwkCmd_t *pCmd)
 	u32 status;
 	u16 shortAddr;
 	u16 addrmapIdx;
+	u16 ownIdx;
+	u8  ownCreated = 0;
+	u8  parentCreated = 0;
 	tl_zb_normal_neighbor_entry_t *pOldParent;
 	tl_zb_addition_neighbor_entry_t *pParent;
 
@@ -1504,9 +1563,10 @@ void tl_zbNwkRejoinRespCmdHandler(void *arg, nwk_hdr_t *pNwkHdr, nwkCmd_t *pCmd)
 		goto REJECTED;
 	}
 
-	g_zbInfo.macPib.shortAddress = shortAddr;
-	g_zbInfo.nwkNib.nwkAddr = shortAddr;
-	tl_zbNwkAddrMapAdd(shortAddr, g_zbInfo.macPib.extAddress, &addrmapIdx);
+	if (nwkJoinAddrMapAdd(shortAddr, g_zbInfo.macPib.extAddress, &ownIdx,
+	                      &ownCreated)) {
+		goto REJECTED;
+	}
 	if (g_zbNwkCtx.state == NLME_STATE_REJOIN) {
 		tl_zb_normal_neighbor_entry_t entry;
 		pParent = g_zbNwkCtx.join.rejoin.pParent;
@@ -1529,7 +1589,10 @@ void tl_zbNwkRejoinRespCmdHandler(void *arg, nwk_hdr_t *pNwkHdr, nwkCmd_t *pCmd)
 				g_zbNwkCtx.parentIsChanged = 1;
 			}
 		}
-		tl_zbNwkAddrMapAdd(pParent->shortAddr, pNwkHdr->srcIeeeAddr, &addrmapIdx);
+		if (nwkJoinAddrMapAdd(pParent->shortAddr, pNwkHdr->srcIeeeAddr,
+		                      &addrmapIdx, &parentCreated)) {
+			goto UNDO;
+		}
 		memset(&entry, 0, sizeof(entry));
 		entry.addrmapIdx = addrmapIdx;
 		entry.deviceType = pParent->deviceType;
@@ -1537,12 +1600,25 @@ void tl_zbNwkRejoinRespCmdHandler(void *arg, nwk_hdr_t *pNwkHdr, nwkCmd_t *pCmd)
 		entry.rxOnWhileIdle = 1;
 		entry.lqi = pParent->lqi;
 		entry.outgoingCost = 1;
-		tl_zbNeighborTableUpdate(&entry, 1);
+		if (!tl_zbNeighborTableUpdate(&entry, 1)) {
+			if (parentCreated) {
+				tl_zbNwkAddrMapDelete(addrmapIdx);
+			}
+			goto UNDO;
+		}
+		g_zbNwkCtx.parent = entry.addrmapIdx;
 		g_zbInfo.nwkNib.depth = entry.depth + (entry.depth < g_zbInfo.nwkNib.maxDepth);
 		tl_zbAdditionNeighborReset();
 	}
+	g_zbInfo.macPib.shortAddress = shortAddr;
+	g_zbInfo.nwkNib.nwkAddr = shortAddr;
 	status = 0;
 	goto CONFIRM;
+
+UNDO:
+	if (ownCreated) {
+		tl_zbNwkAddrMapDelete(ownIdx);
+	}
 
 REJECTED:
 	if (g_zbNwkCtx.state == NLME_STATE_REJOIN) {
