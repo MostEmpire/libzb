@@ -1,0 +1,4 @@
+build/
+environment.txt
+__pycache__/
+*.pyc

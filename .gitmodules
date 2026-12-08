@@ -1,0 +1,8 @@
+[submodule "deps/tc32-common"]
+	path = deps/tc32-common
+	url = ../tc32-common
+	branch = factory-original
+[submodule "deps/libdrv"]
+	path = deps/libdrv
+	url = ../libdrv
+	branch = factory-original
